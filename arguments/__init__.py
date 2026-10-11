@@ -130,6 +130,10 @@ class OptimizationParams(ParamGroup):
         self.random_background = False
         self.min_opacity = 0.005
         self.lr_scale_mode = "sqrt"  # can be "linear", "sqrt", or "accumu"
+        # How Adam betas are adjusted for bsz in "sqrt" mode: "pow" (beta**bsz, main)
+        # or "linear" (max(0.5, 1 - (1 - beta) * bsz), the rule on the neurips
+        # branch used for the paper's experiments).
+        self.adam_betas_mode = "pow"
         super().__init__(parser, "Optimization Parameters")
 
 
@@ -195,6 +199,14 @@ class DebugParams(ParamGroup):
         self.time_image_loading = False  # Log image loading time.
 
         self.nsys_profile = False  # profile with nsys.
+        # With nsys_profile: cudaProfilerStart at the step containing this image
+        # index and cudaProfilerStop nsys_profile_steps steps later, for
+        # `nsys profile --capture-range=cudaProfilerApi`. -1: no capture range.
+        self.nsys_profile_from_iter = -1
+        self.nsys_profile_steps = 20
+        # Write the wall time at the end of every step (after its final
+        # cuda.synchronize) to step_times_ws=<W>_rk=0.log.
+        self.log_step_times = False
         self.drop_initial_3dgs_p = 0.0  # profile with nsys.
         self.drop_duplicate_gaussians_coeff = 1.0
 

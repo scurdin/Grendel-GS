@@ -1,4 +1,5 @@
 import os
+import time
 import torch
 import json
 from utils.loss_utils import l1_loss
@@ -92,6 +93,13 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
     num_trained_batches = 0
 
     ema_loss_for_log = 0
+    step_times_file = None
+    if args.log_step_times and utils.GLOBAL_RANK == 0:
+        step_times_file = open(
+            args.log_folder + "/step_times_ws=" + str(utils.WORLD_SIZE) + "_rk=0.log",
+            "a",
+        )
+    nsys_stop_iter = args.nsys_profile_from_iter + args.nsys_profile_steps * args.bsz
     for iteration in range(
         start_from_this_iteration, opt_args.iterations + 1, args.bsz
     ):
@@ -103,6 +111,11 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
         gaussians.update_learning_rate(iteration)
         num_trained_batches += 1
         timers.clear()
+        if args.nsys_profile and args.nsys_profile_from_iter > 0:
+            if iteration <= args.nsys_profile_from_iter < iteration + args.bsz:
+                torch.cuda.cudart().cudaProfilerStart()
+            if iteration <= nsys_stop_iter < iteration + args.bsz:
+                torch.cuda.cudart().cudaProfilerStop()
         if args.nsys_profile:
             nvtx.range_push(f"iteration[{iteration},{iteration+args.bsz})")
         # Every 1000 its we increase the levels of SH up to a maximum degree
@@ -337,6 +350,8 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
             viewpoint_cam.original_image = None
         if args.nsys_profile:
             nvtx.range_pop()
+        if step_times_file is not None:
+            step_times_file.write(f"{iteration} {time.time():.6f}\n")
         if utils.check_enable_python_timer():
             timers.printTimers(iteration, mode="sum")
         log_file.flush()
@@ -367,7 +382,7 @@ def training_report(
         utils.print_rank_0("\n[ITER {}] Start Testing".format(iteration))
 
         validation_configs = (
-            {"name": "test", "cameras": scene.getTestCameras(), "num_cameras": len(scene.getTestCameras())},
+            {"name": "test", "cameras": scene.getTestCameras(), "num_cameras": len(scene.getTestCameras() or [])},
             {
                 "name": "train",
                 "cameras": scene.getTrainCameras(),
