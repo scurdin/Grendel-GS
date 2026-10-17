@@ -543,7 +543,15 @@ def merge_multiple_checkpoints(checkpoint_files):
         [model_params[8] for model_params in all_model_params], dim=0
     )
     denom = torch.cat([model_params[9] for model_params in all_model_params], dim=0)
-    opt_dict = None
+    # Concatenate Adam's per-Gaussian moments too (see get_part_of_checkpoints)
+    opt_dict = all_model_params[0][10]
+    if opt_dict is not None:
+        for pid, state in opt_dict["state"].items():
+            for key, value in state.items():
+                if torch.is_tensor(value) and value.dim() > 0:
+                    state[key] = torch.cat(
+                        [mp[10]["state"][pid][key] for mp in all_model_params], dim=0
+                    )
     spatial_lr_scale = all_model_params[0][-1]
 
     merged_model_params = (
@@ -586,7 +594,14 @@ def get_part_of_checkpoints(checkpoint_file, num_parts, part_id):
     max_radii2D = model_params[7][start_idx:end_idx]
     xyz_gradient_accum = model_params[8][start_idx:end_idx]
     denom = model_params[9][start_idx:end_idx]
-    opt_dict = None
+    # Keep Adam's moments for this part: restarting them empty moves every
+    # parameter by about one learning rate per step for the first steps.
+    opt_dict = model_params[10]
+    if opt_dict is not None:
+        for state in opt_dict["state"].values():
+            for key, value in state.items():
+                if torch.is_tensor(value) and value.dim() > 0 and value.shape[0] == num_gaussians:
+                    state[key] = value[start_idx:end_idx].contiguous()
     spatial_lr_scale = model_params[11]
 
     new_model_params = (

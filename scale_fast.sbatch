@@ -9,17 +9,18 @@
 #SBATCH --view=default
 #SBATCH --output=logs/scale-fast-%j.log
 
-# Strong scaling of --backend fast on Rubble: the 31.9M model (1-node EXP 7
-# at 150.5k images, as PLY, split evenly over the ranks), bsz 16, 200 steps,
-# densification off, on $SLURM_NNODES nodes x 4 GPUs. Submit once per node
-# count, e.g. `sbatch -N 4 scale_fast.sbatch`.
+# Strong scaling of --backend fast on Rubble: the 1-node EXP 7 checkpoint at
+# 150k images (31.9M Gaussians with Adam state, densification over), split
+# over or merged onto the ranks, bsz 16, 200 steps, on $SLURM_NNODES nodes x
+# 4 GPUs. Submit once per node count, e.g. `sbatch -N 4 scale_fast.sbatch`.
 #
 #   pairs     split balanced by this step's Gaussian-tile pairs per row
 #   uniform   equal rows per GPU (what the balancing buys)
 #   ws1       1 GPU, bsz 16: the baseline for the speedup at equal batch
 #             (run with -N 1 only)
-# Starting from a PLY leaves the position LR at 0 and Adam's state empty; the
-# runs measure time per step, not training. Default backend for comparison:
+# (A first attempt, jobs 5078020-22, started from the PLY: empty Adam state
+# reshaped the model within 200 steps, 3x fewer pairs; discarded.)
+# Default backend for comparison:
 # 1032 ms/step on 1 node (job 4989733), 332 on 4 nodes (late phase of the
 # 4-node EXP 7 run, timer-sampled steps).
 # Each run reloads the 79 GB of images (~3 min).
@@ -27,7 +28,8 @@
 set -euxo pipefail
 export VENV=/capstor/scratch/cscs/scurdin/venvs/grendel
 export DATA=/capstor/scratch/cscs/scurdin/data/rubble/rubble-colmap
-export PLY=/capstor/scratch/cscs/scurdin/output/profile_grendel_rubble_4989733/B_ws1/point_cloud/iteration_150500
+export CKPT=/capstor/scratch/cscs/scurdin/output/grendel_rubble_paper_exp7_1n/checkpoints/149985
+export START=150001
 export OUT=/capstor/scratch/cscs/scurdin/output/scale_fast_${SLURM_NNODES}n_$SLURM_JOB_ID
 export MASTER_ADDR=$(scontrol show hostnames $SLURM_JOB_NODELIST | head -n 1)
 export MASTER_PORT=29500
@@ -35,11 +37,12 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export PHASES=${PHASES:-pairs uniform}
 export STEPS=200
 mkdir -p $OUT
-test -f $PLY/point_cloud_rk0_ws1.ply
+test -f $CKPT/chkpnt_ws=4_rk=0.pth
 
 export COMMON="-s $DATA --llffhold 83 --eval --backend fast
-    --init_ply_folder $PLY --disable_auto_densification --lr_scale_mode sqrt
-    --bsz 16 --iterations $((16 * STEPS)) --test_iterations 999999999
+    --start_checkpoint $CKPT --densify_until_iter 50000 --densify_grad_threshold 0.0001
+    --percent_dense 0.002 --opacity_reset_interval 9000 --lr_scale_mode sqrt
+    --bsz 16 --iterations $((START + 16 * STEPS - 1)) --test_iterations 999999999
     --log_interval 160 --enable_timer --log_step_times --log_render_work"
 
 srun -u bash <<'EOF'
@@ -70,13 +73,13 @@ EOF
 # first 20 steps and the last (saving)
 python3 - <<'PY'
 import glob, os, statistics as st
-out = os.environ["OUT"]
+out, start = os.environ["OUT"], int(os.environ["START"])
 for run in os.environ["PHASES"].split():
     paths = glob.glob(f"{out}/{run}/step_times_ws=*_rk=0.log")
     if not paths:
         continue
     t = [float(l.split()[1]) for l in open(paths[0])]
-    sampled = lambda i: any((1 + 16 * i + k) % 160 == 1 for k in range(16))
+    sampled = lambda i: any((start + 16 * i + k) % 160 == 1 for k in range(16))
     d = [t[i] - t[i - 1] for i in range(20, len(t) - 1) if not sampled(i)]
     print(f"{run} ({os.path.basename(paths[0])}): {len(d)} steps, mean {1000 * st.mean(d):.1f} ms/step,"
           f" median {1000 * st.median(d):.1f}, {16 / st.mean(d):.1f} images/s")
