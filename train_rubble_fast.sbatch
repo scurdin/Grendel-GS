@@ -16,7 +16,9 @@
 # Default backend, same setup: 31,890,301 Gaussians, 27.50 test PSNR,
 # 3h57m (job 4950985).
 #   MODE=threshold  Grendel's gradient-threshold densification
-#   MODE=budget     --budget $BUDGET (default 32M): taming's count schedule
+#   MODE=budget     --budget $BUDGET (default 32M), SCHEDULE=taming|linear
+#   ITERS           images to train (default 200000; e.g. 50000 for the
+#                   densification phase only)
 # e.g. `sbatch --export=ALL,MODE=budget,BUDGET=32000000 train_rubble_fast.sbatch`
 
 set -euxo pipefail
@@ -24,11 +26,13 @@ export VENV=/capstor/scratch/cscs/scurdin/venvs/grendel
 export DATA=/capstor/scratch/cscs/scurdin/data/rubble/rubble-colmap
 export MODE=${MODE:-threshold}
 export BUDGET=${BUDGET:-32000000}
-export ITERS=200000
-TAG=$MODE; [ $MODE = budget ] && TAG=budget$((BUDGET / 1000000))M
+export ITERS=${ITERS:-200000}
+export SCHEDULE=${SCHEDULE:-taming}
+TAG=$MODE; [ $MODE = budget ] && TAG=budget$((BUDGET / 1000000))M_$SCHEDULE
+[ $ITERS != 200000 ] && TAG=${TAG}_$((ITERS / 1000))k
 export OUT=/capstor/scratch/cscs/scurdin/output/rubble_fast_${TAG}_$SLURM_JOB_ID
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-[ $MODE = budget ] && export EXTRA="--budget $BUDGET" || export EXTRA=""
+[ $MODE = budget ] && export EXTRA="--budget $BUDGET --budget_schedule $SCHEDULE" || export EXTRA=""
 
 srun -u bash <<'EOF'
     . $VENV/bin/activate
@@ -39,7 +43,7 @@ srun -u bash <<'EOF'
         --densify_until_iter 50000 --densify_grad_threshold 0.0001 --percent_dense 0.002 \
         --opacity_reset_interval 9000 --lr_scale_mode sqrt \
         --log_interval 1000 \
-        --test_iterations 7000 15000 30000 50000 100000 150000 $ITERS \
+        --test_iterations $(for i in 7000 15000 30000 50000 100000 150000 $ITERS; do [ $i -le $ITERS ] && echo -n "$i "; done) \
         --save_iterations $ITERS \
         --enable_timer --end2end_time --check_gpu_memory < /dev/null
 EOF

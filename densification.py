@@ -182,9 +182,9 @@ def gsplat_densification(iteration, scene, gaussians, batched_screenspace_pkg):
 
 
 def budget_target(iteration, gaussians):
-    """Target total count at this densification step: taming-3dgs's Eq. 2, a
-    concave quadratic from the count at the first step to --budget, reached
-    at the last step before --densify_until_iter."""
+    """Target total count at this densification step, from the count at the
+    first step to --budget at the last step before --densify_until_iter:
+    taming-3dgs's Eq. 2 (concave quadratic, front-loaded) or linear."""
     args = utils.get_args()
     if getattr(gaussians, "budget_start_count", None) is None:
         n = torch.tensor([gaussians.get_xyz.shape[0]], device="cuda", dtype=torch.int64)
@@ -197,6 +197,8 @@ def budget_target(iteration, gaussians):
     x = min(1.0, max(0.0, (iteration - args.densify_from_iter) / span))
     if iteration + args.densification_interval > args.densify_until_iter:
         x = 1.0
+    if args.budget_schedule == "linear":
+        return n0 + (args.budget - n0) * x
     return n0 + (args.budget - n0) * (2 * x - x * x)
 
 

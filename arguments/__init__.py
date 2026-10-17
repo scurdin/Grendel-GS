@@ -133,6 +133,7 @@ class OptimizationParams(ParamGroup):
         # Otherwise densification adds the top-scoring Gaussians to follow
         # taming-3dgs's count schedule up to this budget at densify_until_iter.
         self.budget = 0.0
+        self.budget_schedule = "taming"  # "taming" (concave) or "linear"
         self.lr_scale_mode = "sqrt"  # can be "linear", "sqrt", or "accumu"
         # How Adam betas are adjusted for bsz in "sqrt" mode: "pow" (beta**bsz, main)
         # or "linear" (max(0.5, 1 - (1 - beta) * bsz), the rule on the neurips
@@ -154,6 +155,9 @@ class DistributionParams(ParamGroup):
         # in units of pairs, for per-pixel work); "uniform" splits rows evenly.
         self.balance = "pairs"
         self.balance_tile_cost = 100.0
+        # Move a split point to an image border if that changes its GPU's
+        # share of the cost by at most this fraction (0: only within 1 row).
+        self.balance_snap = 0.0
         # Rasterizer tile size of the fast backend (16 or 8; the split stays on
         # 16-pixel rows).
         self.raster_tile = 16

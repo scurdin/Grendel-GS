@@ -123,21 +123,32 @@ def preprocess(cameras, pc, mode="train"):
     return pkg
 
 
-def split_rows(cost, world_size, min_rows):
+def split_rows(cost, world_size, min_rows, snap=0.0):
     """Split points over the concatenated rows with equal cost per part, each
-    part at least min_rows rows long."""
+    part at least min_rows rows long. A point moves to the nearest image
+    border if that shifts the cost by at most `snap` of a part's share:
+    cutting an image costs an extra band (loading, rendering, loss) and
+    pairs duplicated across the cut."""
     n = cost.numel()
     prefix = torch.cumsum(cost.double(), 0)
-    targets = torch.arange(1, world_size, device=cost.device) * (prefix[-1] / world_size)
+    share = prefix[-1] / world_size
+    targets = torch.arange(1, world_size, device=cost.device) * share
     pos = [0] + torch.searchsorted(prefix, targets, right=True).cpu().tolist() + [n]
-    # snap points within one row of an image border to it, as Grendel does,
-    # then enforce the minimum part size from both ends
+    borders = torch.arange(0, n + 1, utils.TILE_Y, device=cost.device)
+    border_cost = torch.cat([prefix.new_zeros(1), prefix[borders[1:] - 1]])
+    nearest = torch.argmin((border_cost[None, :] - targets[:, None]).abs(), dim=1)
+    gap = (border_cost[nearest] - targets).abs() / share
+    nearest, gap = borders[nearest].cpu().tolist(), gap.cpu().tolist()
     for i in range(1, world_size):
         r = pos[i] % utils.TILE_Y
-        if r <= 1:
+        if gap[i - 1] <= snap:
+            pos[i] = nearest[i - 1]
+        # within one row of an image border: snap, as Grendel does
+        elif r <= 1:
             pos[i] -= r
         elif r >= utils.TILE_Y - 1:
             pos[i] += utils.TILE_Y - r
+    # then enforce the minimum part size from both ends
     for i in range(1, world_size):
         pos[i] = max(pos[i], pos[i - 1] + min_rows)
     for i in range(world_size - 1, 0, -1):
@@ -160,7 +171,11 @@ def division(cameras, pkg, balance=None):
         cost = torch.ones(hist.numel(), device="cuda", dtype=torch.float64)
     else:
         raise ValueError(f"unknown --balance {balance}")
-    pos = split_rows(cost, world_size, min_rows=2) if world_size > 1 else [0, hist.numel()]
+    pos = (
+        split_rows(cost, world_size, min_rows=2, snap=args.balance_snap)
+        if world_size > 1
+        else [0, hist.numel()]
+    )
     pkg["division_pos"] = pos
     return strategies_from_division_pos(cameras, pos)
 

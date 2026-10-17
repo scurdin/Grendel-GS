@@ -16,6 +16,8 @@
 #
 #   pairs     split balanced by this step's Gaussian-tile pairs per row
 #   uniform   equal rows per GPU (what the balancing buys)
+#   pairs_snapX  pairs, moving split points to image borders when that costs
+#             at most 0.X of a GPU's share (--balance_snap)
 #   ws1       1 GPU, bsz 16: the baseline for the speedup at equal batch
 #             (run with -N 1 only)
 # (A first attempt, jobs 5078020-22, started from the PLY: empty Adam state
@@ -23,7 +25,8 @@
 # Default backend for comparison:
 # 1032 ms/step on 1 node (job 4989733), 332 on 4 nodes (late phase of the
 # 4-node EXP 7 run, timer-sampled steps).
-# Each run reloads the 79 GB of images (~3 min).
+# Each run reloads the 79 GB of images (~3 min); CAMS=600 trains on the first
+# 600 views only (~1 min), for comparisons within one job.
 
 set -euxo pipefail
 export VENV=/capstor/scratch/cscs/scurdin/venvs/grendel
@@ -43,7 +46,8 @@ export COMMON="-s $DATA --llffhold 83 --eval --backend fast
     --start_checkpoint $CKPT --densify_until_iter 50000 --densify_grad_threshold 0.0001
     --percent_dense 0.002 --opacity_reset_interval 9000 --lr_scale_mode sqrt
     --bsz 16 --iterations $((START + 16 * STEPS - 1)) --test_iterations 999999999
-    --log_interval 160 --enable_timer --log_step_times --log_render_work"
+    --log_interval 160 --enable_timer --log_step_times --log_render_work
+    $([ -n "${CAMS:-}" ] && echo "--num_train_cameras $CAMS")"
 
 srun -u bash <<'EOF'
     set -uxo pipefail
@@ -61,7 +65,8 @@ srun -u bash <<'EOF'
             python -m torch.distributed.run \
                 --nnodes=$SLURM_NNODES --nproc-per-node=4 --node-rank=$SLURM_NODEID \
                 --master-addr=$MASTER_ADDR --master-port=$MASTER_PORT \
-                train.py $COMMON --model_path $OUT/$RUN --balance $RUN < /dev/null
+                train.py $COMMON --model_path $OUT/$RUN --balance ${RUN%%_*} \
+                $([[ $RUN == *_snap* ]] && echo "--balance_snap 0.${RUN##*_snap}") < /dev/null
         fi
         echo "${RUN}_exit $?"
         rm -rf $OUT/$RUN/point_cloud

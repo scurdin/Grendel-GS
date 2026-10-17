@@ -2411,11 +2411,17 @@ def load_camera_from_cpu_to_all_gpu(batched_cameras, batched_strategies, gpuid2t
             if camera_id_in_batch == last_task[0]:
                 coverage_max_y = coverage_max_y_last_task
 
-            batched_cameras[camera_id_in_batch].original_image = (
-                batched_cameras[camera_id_in_batch]
-                .original_image_backup[:, coverage_min_y:coverage_max_y, :]
-                .cuda()
-            )
+            # A band of rows of a (3, H, W) CPU image is 3 strided chunks;
+            # .cuda() on it first makes a contiguous copy on the CPU. Copy each
+            # channel's rows (contiguous) instead.
+            backup = batched_cameras[camera_id_in_batch].original_image_backup
+            if coverage_min_y == 0 and coverage_max_y == backup.shape[1]:
+                band = backup.cuda()
+            else:
+                band = torch.stack(
+                    [backup[c, coverage_min_y:coverage_max_y].cuda() for c in range(backup.shape[0])]
+                )
+            batched_cameras[camera_id_in_batch].original_image = band
             coverage_min_max_y[camera_id_in_batch] = (coverage_min_y, coverage_max_y)
         return coverage_min_max_y
 
