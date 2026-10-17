@@ -99,6 +99,17 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
             args.log_folder + "/step_times_ws=" + str(utils.WORLD_SIZE) + "_rk=0.log",
             "a",
         )
+    render_work_file = None
+    if args.log_render_work:
+        render_work_file = open(
+            args.log_folder
+            + "/render_work_ws="
+            + str(utils.WORLD_SIZE)
+            + "_rk="
+            + str(utils.GLOBAL_RANK)
+            + ".log",
+            "a",
+        )
     nsys_stop_iter = args.nsys_profile_from_iter + args.nsys_profile_steps * args.bsz
     for iteration in range(
         start_from_this_iteration, opt_args.iterations + 1, args.bsz
@@ -352,6 +363,13 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
             nvtx.range_pop()
         if step_times_file is not None:
             step_times_file.write(f"{iteration} {time.time():.6f}\n")
+        if render_work_file is not None:
+            for camera, stats in zip(batched_cameras, batch_statistic_collector):
+                if "n_pairs" in stats:
+                    render_work_file.write(
+                        f"{iteration} {camera.image_name} {int(stats['n_pairs'])}"
+                        f" {int(stats.get('n_contrib', -1))}\n"  # -1: not available (gsplat)
+                    )
         if utils.check_enable_python_timer():
             timers.printTimers(iteration, mode="sum")
         log_file.flush()

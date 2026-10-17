@@ -160,59 +160,341 @@ What's behind each category:
   factor. Reducing the work (per-view pairs) addresses the first, and helps
   forward, binning and backward together.
 
+## Model swap: each renderer on each model (job 5031096)
+
+Setup: `profile_model_swap.sbatch`, summary by
+`profiling/summarize_model_swap.py`, output in
+`.../output/model_swap_5031096/summary.md`. One GPU, bsz 1, model frozen (no
+optimizer step, so ~44 ms less for Grendel and ~3.5 ms less for LiteGS than in
+the runs above). Grendel's model is the 31.9M one at 150.5k images, LiteGS's
+the 32M final model.
+
+| Renderer | Model | ms per view | Gaussian-tile pairs per view | Test PSNR |
+|---|---|---|---|---|
+| Grendel | Grendel's | 255 | 113M (16x16 tiles) | 26.63 |
+| Grendel | LiteGS's | 549 | 393M | 11.18 (wrong colours, see below) |
+| LiteGS | LiteGS's | 46.4 | 94M (8x16 tiles) | 26.36 |
+| LiteGS | Grendel's | 28.2 | 34M | 25.08 |
+
+Kernel time per view (ms, nsys):
+
+| Category | Grendel on its model | Grendel on LiteGS's | LiteGS on its model | LiteGS on Grendel's |
+|---|---|---|---|---|
+| render backward | 140.0 | 332.1 | 17.6 | 7.0 |
+| render forward | 21.8 | 56.8 | 4.3 | 1.8 |
+| binning + sort | 14.6 | 51.0 | 15.6 | 3.9 |
+| preprocess | 4.2 | 4.5 | 3.5 | 2.3 |
+| loss (SSIM + L1) | 26.0 | 26.1 | 2.1 | 2.1 |
+| concat / copies | 19.9 | 19.9 | 0.3 | 0.3 |
+| other elementwise | 23.2 | 22.8 | 2.6 | 2.3 |
+| **total** | **249.7** | **513.2** | **46.1** | **19.7** |
+
+**The model isn't the cause. The renderer is.**
+- **Grendel's model is the cheaper one, in both renderers.**
+  - It has 0.28x (Grendel renderer) and 0.35x (LiteGS renderer) the pairs of
+    LiteGS's model per view, median over the same views.
+  - LiteGS renders it in 28 ms against 46 ms for its own model.
+  - Reason: LiteGS's Gaussians are larger and more transparent. Median longest
+    axis is 3.2x Grendel's (log-scale -4.52 against -5.68), median opacity
+    0.10 against 0.42.
+- **On the same model, Grendel's renderer makes 6.9-8.4x more work.**
+  Measured as pairs x tile area, i.e. the pixels each Gaussian is tested
+  against: 6.9x on Grendel's model, 8.4x on LiteGS's. That's the "~5x more
+  work" seen in the ncu run.
+  - Grendel assigns each Gaussian a square of 3 sigma around its centre,
+    whatever its opacity.
+  - LiteGS computes each Gaussian's extent from its opacity (where alpha
+    falls below 1/255) and uses 8x16 tiles. Faint Gaussians get small or no
+    footprints.
+- **Per unit of work, Grendel's kernels are 1.7-3x slower.** On Grendel's
+  model, Grendel against LiteGS:
+
+  | | Time ratio | Per unit of work (÷ 6.9) |
+  |---|---|---|
+  | render backward | 20x | ~2.9x |
+  | render forward | 12x | ~1.75x |
+  | binning | 3.7x | below 1 |
+
+- **About 70 ms per view is fixed overhead.** SSIM (26 ms), concat (20 ms)
+  and other elementwise work (23 ms) don't depend on the model: they're the
+  same on both models in Grendel, and add up to 28% of Grendel-on-Grendel.
+
+**PSNR checks:**
+- **Grendel on its own model: 26.63.** Its own training eval at 150k was
+  26.34, and this model trained 500 images further.
+- **LiteGS on its own model: 26.36.** Matches.
+- **Grendel on LiteGS's model: 11.18, wrong colours.** LiteGS doesn't clamp
+  each Gaussian's colour at 0 (it clamps only the final image). Its model
+  uses that: 11% of its Gaussians have a negative base colour (4.3% below -0.1,
+  down to -0.44), mostly faint ones that darken the image. Grendel (stock
+  3DGS) clamps them to 0. Only 2.2% of Grendel's Gaussians are negative, and
+  only slightly.
+- **LiteGS on Grendel's model: 25.08**, 1.55 dB below Grendel's own render.
+  Unclamped colours (Grendel's slightly negative Gaussians render darker) and
+  LiteGS's tighter bounds dropping faint tails are possible reasons; not
+  separated.
+- **The timings and pair counts are valid even where colours are wrong.**
+  Coverage, sorting and early termination depend on positions, shapes and
+  opacities, not colour.
+
+## Why Grendel's backward is 6x its forward, and LiteGS's 4x
+
+From the raw ncu counters (`ncu --import ... --page raw`) of both reports.
+Each code is on its own model, two views each.
+
+| | Grendel forward | Grendel backward | LiteGS forward | LiteGS backward |
+|---|---|---|---|---|
+| Duration | 27 ms | 160-169 ms | 3.9-6.6 ms | 16.5-27 ms |
+| Warp instructions executed | 19.6-19.8 G | 28.1-33.9 G | 2.6-4.4 G | 11.4-18.6 G |
+| IPC | 3.6 | 0.9-1.0 | 3.3 | 3.4 |
+| Atomic (RED) instructions | — | 525-557 M | — | 300-485 M |
+| L1 sectors per atomic instruction | — | **~18** | — | **1** |
+| Top stalls (cycles per instruction) | not_selected 6, barrier 3 | **short_scoreboard 11-13, mio_throttle 7-10** | not_selected 5 | not_selected 3.5 |
+
+**LiteGS's 4x is reasonable.**
+- Its backward executes 4.2-4.4x the forward's instructions and runs at the
+  same IPC (3.4 against 3.3) and SM throughput (85% against 83%). So the time
+  ratio is just the arithmetic of the gradient: re-evaluating each
+  Gaussian's weight, undoing transmittance, 9 gradient terms per
+  Gaussian-pixel pair, and warp reductions of them.
+- Nothing stalls. The kernel issues an instruction almost every cycle a
+  warp is ready.
+- Lowering the ratio further would take an algorithmic change, such as
+  per-Gaussian accumulation (taming-3dgs below), not tuning.
+
+**Grendel's 6x is a stall, not work.**
+- Its backward executes only 1.4-1.7x the forward's instructions, but at
+  IPC 0.9-1.0 instead of 3.6.
+- The cause is the gradient atomics. `BACKWARD::renderCUDA`
+  (`backward.cu`, ~lines 556-588) issues 9 `atomicAdd`s per Gaussian-pixel
+  pair (3 colour, 2 mean2D, 3 conic, 1 opacity) from every lane.
+- All 32 lanes of a warp process the same Gaussian at the same time, so each
+  atomic instruction is 32 updates to one address. They serialize in L2:
+  ~10 G sector updates per view, against 0.3-0.5 G for LiteGS.
+- The atomics queue in the memory pipe (`mio_throttle`), and dependent
+  instructions wait for them (`short_scoreboard`). 62 registers per thread
+  (50% occupancy) leave few other warps to hide this.
+- LiteGS sums each gradient across the warp with shuffles first
+  (`warp_reduce_sum`, `raster.cu` ~lines 796-850), and lane 0 issues one
+  atomic per value. It also skips a Gaussian for the whole warp when no lane
+  uses it (`__any_sync`), and packs two pixels per thread in `half2`.
+- **Estimate:** with warp reduction, the instructions grow by the shuffles
+  (~5-6 G) to ~35-40 G. At forward-like IPC that's ~50-60 ms under ncu
+  instead of ~165, i.e. backward about 2x the forward rather than 6x. In nsys
+  terms, ~45-50 ms per view instead of 140.
+
+### Ways to close the gap, cheapest first
+
+1. **Measure Grendel's existing gsplat backend (`--backend gsplat`).** It's
+   already built and selectable. Its backward
+   (`submodules/gsplat/gsplat/cuda/csrc/rasterize_to_pixels_bwd.cu`)
+   already does what LiteGS does:
+   - `warpSum` over the warp, then `atomicAdd` from lane 0 only;
+   - `warp.any(valid)` to skip a Gaussian no lane uses.
+
+   It still uses 3-sigma radii and 16x16 tiles, so pair counts stay the same.
+   A frozen run on Grendel's model (like G_on_G, plus `--backend gsplat`)
+   isolates the effect of warp reduction alone.
+   - Check first that the gsplat path supports `--log_render_work` and the
+     PSNR eval. Its `stats_collector` has a "TODO: fix".
+2. **Port warp reduction into `diff-gaussian-rasterization`'s backward.**
+   - A local change in one kernel. The early `continue`s (past the last
+     contributor, `alpha < 1/255`) must become zero contributions so that
+     every lane reaches the reduction.
+   - Then `cg::reduce` the 9 values over the warp, and lane 0 does the
+     atomics. Skip the reduction when no lane is valid.
+   - Keeps Grendel's own pipeline and pixel-slice logic unchanged.
+3. **Cut register pressure** (62 → ≤48 for 62.5%+ occupancy), e.g. with
+   `__launch_bounds__(256, 3)`. Second-order once atomics are gone; check
+   with ncu for spills.
+4. **Per-Gaussian (splat-parallel) backward, as in taming-3dgs**
+   (`~/taming-3dgs/submodules/diff-gaussian-rasterization`, kernel
+   `PerGaussianRenderCUDA`).
+   - Each thread owns a Gaussian, walks the tile's pixels and accumulates in
+     registers. That's one set of atomics per Gaussian per 32-Gaussian
+     bucket.
+   - Needs the forward to save per-bucket transmittance and colour state:
+     more memory, and interaction with Grendel's pixel slices.
+   - Larger port; worth it only if 1-2 fall short.
+5. **Tighter bounds (Speedy-Splat, item 1 below)** don't change the
+   backward/forward ratio. They shrink both by ~7x and multiply with 1-4.
+
+## Grendel's gsplat backend: warp-reduced backward (job 5057407)
+
+Setup: `profile_gsplat_backend.sbatch`, same as Grendel-on-Grendel in the
+model swap (Grendel's 31.9M model, 1 GPU, bsz 1, frozen), with the default
+backend rerun in the same job. Output: `.../output/gsplat_backend_5057407/`.
+
+| | Default backend | `--backend gsplat` | Ratio |
+|---|---|---|---|
+| ms per view (wall) | 255.1 | **146.3** | **1.74x faster** |
+| render backward (ms, nsys) | 139.3 | **34.1** | **4.1x** |
+| render forward | 21.6 | 19.1 | 1.13x |
+| binning + sort | 14.6 | 11.3 | 1.29x |
+| preprocess | 4.2 | 4.9 | — |
+| loss (SSIM + L1) | 25.8 | 25.9 | — |
+| concat / copies | 19.9 | 16.3 | — |
+| other elementwise | 23.2 | 29.3 | — |
+| **kernel total** | **248.6** | **140.9** | 1.76x |
+| backward / forward | 6.4x | **1.8x** | |
+| pairs per view | 113M | 115M | +2% |
+| test PSNR (frozen model) | 26.63 | 26.31 | -0.31 dB |
+
+**The per-lane atomics explain the slow backward.**
+- Same bounds, same tiles, same pairs (+2%). Summing over the warp before
+  the atomics makes the backward 4.1x faster, and the backward/forward ratio
+  drops from 6.4x to 1.8x.
+- That's even below LiteGS's ~4x, and it fits the ~2x estimated from the ncu
+  counters.
+- **Per unit of work, gsplat's backward now matches LiteGS's.** LiteGS
+  renders this model's backward in 7.0 ms with 6.9x fewer pixel tests. At
+  that work, gsplat's 34.1 ms would be ~4.9 ms.
+- So what's left between Grendel and LiteGS is the bounds (work) and the
+  fixed overhead, not backward efficiency.
+
+**The fixed overhead is now half the time.** Loss, concat and other
+elementwise work total 71.5 ms of 141 (51%), and none of it depends on the
+renderer.
+- Rough budget with the remaining known fixes:
+  - tighter bounds cut backward + forward + binning (64.5 ms) by ~7x, ~-55 ms;
+  - fused SSIM and removing the concat save ~-65 ms.
+- That gives ~20 ms per view, about LiteGS on the same model (19.7 ms).
+- **This makes it concrete that kernel-level work on Grendel would only
+  re-implement gsplat, Speedy-Splat and fused-ssim.** It supports putting
+  the contribution in the distributed part.
+
+**PSNR -0.31 dB on the same frozen model.**
+- The model was trained with the default backend. gsplat differs in small
+  ways: alpha cap 0.999 against 0.99, near plane 0.01 against 0.2, slightly
+  different radii (+2% pairs).
+- A model trained with gsplat would adapt to those. Not yet checked:
+  training quality with `--backend gsplat` from scratch, and its multi-GPU
+  path (`gsplat_all_to_all_communication_final`).
+
+**ncu:** the first attempt profiled only forward kernels. The evaluation at
+step 1 (40 forward-only renders) filled the skip/count window. Fixed (no
+evaluation in the ncu run); rerun with
+`sbatch --export=ALL,PHASES=ncu profile_gsplat_backend.sbatch`.
+- The forward numbers it did get (eval views): 40 registers, 75% warps
+  active, 14-20 G instructions, 20-29 ms, no atomics. That's comparable to
+  the default forward (32 registers, 99% warps active, 19.6 G, 27 ms).
+
+## gsplat backend on 4 GPUs (job 5059199)
+
+Setup: `test_gsplat_multigpu.sbatch`, 1 node.
+
+**Truck (bsz 4, 30k, from scratch): gsplat trains correctly, 1.14x faster.**
+
+| | Default | gsplat |
+|---|---|---|
+| Test PSNR (30k) | 25.43 | 25.38 |
+| Train PSNR | 26.54 | 26.45 |
+| Gaussians | 2,501,144 | 2,476,364 |
+| Training time | 177.2 s | 155.6 s |
+| Backward per step (after 15k) | 11.7 ms | 9.7 ms |
+
+- Quality and count agree within run-to-run noise (the default's Sept. run
+  gave 25.40). So gsplat's densification-gradient scaling matches.
+- Truck is too small to show the kernel gains. During densification,
+  gsplat's preprocess is slower (10.0 against 1.4 ms per step).
+
+**Rubble (bsz 16, from the 150k checkpoint, 32M, 300 steps): only 1.12x.**
+
+| Per step, rank 0 (timers) | Default (1-node EXP 7, after 100k) | gsplat |
+|---|---|---|
+| backward | 737.9 ms | 622.0 ms (1.19x) |
+| forward render | 161.4 | 122.2 (1.32x) |
+| loss | 74.1 | 70.6 |
+| all-to-all | 35.4 | 36.2 |
+| preprocess | 10.8 | 23.8 (2.2x slower) |
+| load cameras | 9.8 | 14.8 |
+| optimizer | 12.5 | 12.3 |
+| **wall per step** | **1032 ms** (job 4989733) | **921 ms** (17.4 images/s) |
+| Imbalance, render forward (max/mean) | 1.05 (p90 1.10) | 1.09 (p90 1.17) |
+| Imbalance, backward | 1.01 | 1.02 |
+
+- **The 1-GPU gain doesn't carry over.** On 1 GPU, gsplat's render backward
+  was 4.1x faster (139 → 34 ms per image).
+  - Each GPU here renders ~4 image-equivalents per step. If the render
+    backward is ~4 x 139 ≈ 556 ms of the default's 738, gsplat should
+    reach ~320 ms. It takes 622.
+  - So ~300 ms per step in gsplat's multi-GPU backward isn't the
+    rasterizer.
+- **Load balancing isn't the cause.** The gsplat path reports fixed times
+  to the balancer, but on 4 GPUs Rubble stays balanced: 1.09 against 1.05.
+  That may change at 16 GPUs.
+- **Suspect: the batched preprocess on dense (camera x Gaussian) tensors.**
+  At WORLD_SIZE > 1, gsplat projects and evaluates SH for all 16 cameras on
+  all ~8M local Gaussians at once (`fully_fused_projection`, unpacked;
+  `spherical_harmonics` on `shs.expand(B, ...)`).
+  - Its backward produces dense gradients, e.g. SH coefficients of
+    16 x 8M x 48 floats ≈ 25 GB, and then sums them over the cameras.
+  - The default backend's preprocess backward per camera writes into the
+    shared gradients directly.
+  - The forward preprocess being 2.2x slower points the same way.
+  - The mask isn't it: masked tiles exit early in both gsplat raster
+    kernels.
+- **nsys (job 5070645, `PHASES=A,BACKEND=gsplat`): the dense-preprocess
+  suspicion was wrong. The cause is the all-to-all's per-camera indexing.**
+  - Render backward is 4.2x faster here too: 565 → 135 ms per step.
+  - 320 `add` + 400 `fill` kernels per step take 328 ms (37%). Peak memory
+    is 93-96 GB, against 57-60 GB for the default backend.
+  - Source: `gsplat_all_to_all_communication_final` (~line 763) indexes
+    `batched_tensors[k][send_ids]` for every destination rank and camera.
+    Each slice of a dense (B, N, c) tensor gets a full-size zero gradient,
+    which autograd then adds: 4 x 16 x 5 tensors = 320.
+  - Fix: one flat gather per tensor (global index k·N + id). Expected
+    ~600 ms per step (~1.7x over the default backend). Summary in
+    `~/thesis/profile.md`.
+
 ## Optimization candidates for Grendel
 
-Ranked by expected saving. Percentages are of the 1-GPU image (294 ms of
-kernels) and of the 4-GPU step (1001 ms).
+Ranked by expected saving, after the model swap. Numbers are for Grendel
+on its own model, 1 GPU, bsz 1 (250 ms of kernels per view, frozen).
 
-0. **First, split work from efficiency.** The ncu results show Grendel's
-   renderer does ~5x more Gaussian-pixel work per view (see "Grendel kernels
-   under ncu"). Render Grendel's 32M model with LiteGS's kernels (its shards
-   merged into one PLY, loaded through `LITEGS_INIT_PLY`) and count the pairs
-   per view in both.
-   - If LiteGS gets much slower on Grendel's model, the model is the cause.
-     Densification or bounds, not kernels, would then be the lever.
-   - If it stays fast, LiteGS's tighter tiles and bounds are, and they can be
-     ported.
-1. **Render backward, up to -125 ms per image (42%) / ~-490 ms per step (49%)
-   at LiteGS's speed.**
-   - Roughly 5x of the 8.6x gap is work (item 0) and about 2x is efficiency.
-   - The kernel is latency-bound: 36% SM throughput, 50% occupancy from 62
-     registers, atomics resolving in L2, 37% uncoalesced loads.
-   - Options: port LiteGS's warp-reduced backward or taming-3dgs's
-     splat-parallel backward into `diff-gaussian-rasterization`.
-2. **Fused SSIM, ~-24 ms per image (8%) / ~-95 ms per step (10%).**
-   - Replace `pixelwise_ssim_with_mask` with `fused_ssim` (already in
-     `~/LiteGS/litegs/submodules/fused_ssim`).
-   - Catch: Grendel needs the per-pixel SSIM map to mask each GPU's pixel slice.
-     So it needs a fused kernel that returns the map, rather than one that
-     returns only the mean.
-   - Also removes part of "other elementwise".
-3. **Drop the per-step `get_features` concat, ~-11 ms per image (4%), plus
-   its backward copies.**
-   - Store DC and rest coefficients in one tensor and slice it, or pass the
-     two to the rasterizer separately.
-   - Small and self-contained.
-4. **Render forward, up to -17 ms per image (6%) / ~-70 ms per step (7%).**
-   Same kernel family as item 1; likely comes with the same port.
-5. **Sparse Adam: -40 ms per image at bsz 1, but only ~1% at bsz 16.** Only
-   worth doing if smaller per-step batches are a goal.
-6. **Not worth it now:** binning and sort (same as LiteGS), preprocess (1-2%),
-   communication (2-3% on 1 node).
+1. **Tighter Gaussian-tile bounds: the biggest lever (~-150 ms of 250).**
+   - Grendel tests each Gaussian against ~7x the pixels LiteGS does, on the
+     same model. That inflates binning, forward and backward together.
+   - The change: compute each Gaussian's extent from its opacity (the radius
+     where alpha drops below 1/255, as LiteGS does) instead of 3 sigma. Then
+     intersect tiles with that ellipse rather than with its bounding square.
+   - Optionally smaller tiles (LiteGS: 8x16).
+   - Where: preprocess (radius) and `duplicateWithKeys` in
+     `diff-gaussian-rasterization`. Contained, and the image stays the same:
+     the dropped tests are ones the kernel already skips with
+     `alpha < 1/255`.
+   - Estimate at the current per-pair costs, with 7x fewer pairs: backward
+     140 → ~20 ms, forward 22 → ~3, binning 15 → ~2.
+2. **Fixed overhead, ~-65 ms of 250.**
+   - Fused SSIM: 26 → ~2 ms. Needs a variant that returns the per-pixel map
+     for Grendel's pixel-slice mask.
+   - Drop the per-step `get_features` concatenation of all SH coefficients
+     and its backward copies: ~20 ms of copies.
+   - Most of the remaining 23 ms of elementwise work belongs to the PyTorch
+     SSIM.
+3. **Backward kernel efficiency: ~2.9x per unit of work behind LiteGS.**
+   - Latency-bound: 36% SM throughput, 50% occupancy from 62 registers,
+     atomics resolving in L2, 37% uncoalesced loads.
+   - Port LiteGS's warp-reduced backward or taming-3dgs's splat-parallel
+     one.
+   - Do this after item 1: at 7x fewer pairs, backward is ~20 ms, so the
+     port saves ~13 ms instead of ~95.
+4. **Sparse Adam: -40 ms per image at bsz 1, ~1% at bsz 16.** Only worth it
+   for small batches per step.
+5. **Not worth it now:** preprocess (2%), communication (2-3% on 1 node).
 
-If items 1-3 reach LiteGS's speed, Grendel's 1-GPU image drops from ~294 ms
-to ~130 ms of kernels. The rest is the optimizer at bsz 1, the remaining
-elementwise and copy work, binning and the forward render.
+If items 1 and 2 reach the estimates, Grendel's frozen view drops from
+~250 ms to ~35-40 ms, close to LiteGS on the same model (28 ms). The rest is
+mostly the backward kernel's efficiency (item 3).
 
 ## Caveats
 
-- **Different models.** Each method's 32M model has its own sizes and
-  opacities, so the number of Gaussian-tile pairs per view can differ a lot.
-  That can't be told apart from kernel efficiency in these numbers. To
-  separate them:
-  - log the pair count per view in both runs (`num_rendered` in Grendel; the
-    binning allocation size in LiteGS);
-  - or render Grendel's model with LiteGS's kernels.
+- **Different models:** resolved by the model swap. Grendel's model is the
+  cheaper one; the extra work comes from Grendel's renderer.
+- **Colour clamping differs.** Stock 3DGS clamps each Gaussian's colour at
+  0; LiteGS doesn't. So a model doesn't render the same in the other code.
+  This doesn't affect work or timing, but tighter bounds (item 1) must keep
+  Grendel's clamp, or the trained models change.
 - **LiteGS starts with an empty Adam state** (it saved no checkpoint). The
   first epoch is warm-up and isn't counted, and epochs 60 and 61 took the
   same time (78.9 s against 80.1 s).

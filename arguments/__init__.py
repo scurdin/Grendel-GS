@@ -207,6 +207,15 @@ class DebugParams(ParamGroup):
         # Write the wall time at the end of every step (after its final
         # cuda.synchronize) to step_times_ws=<W>_rk=0.log.
         self.log_step_times = False
+        # Start from a trained model: a point_cloud/iteration_* folder (one
+        # point_cloud.ply, or Grendel's point_cloud_rk*_ws*.ply shards). With
+        # --disable_auto_densification and --stop_update_param the model stays
+        # fixed, for profiling the renderer on someone else's model.
+        self.init_ply_folder = ""
+        # Write per camera: Gaussian-tile pairs (sum of n_render) and Gaussian-
+        # pixel steps (sum of n_contrib) to render_work_ws=<W>_rk=<R>.log.
+        # With --backend gsplat (1 GPU only): pairs only, steps written as -1.
+        self.log_render_work = False
         self.drop_initial_3dgs_p = 0.0  # profile with nsys.
         self.drop_duplicate_gaussians_coeff = 1.0
 

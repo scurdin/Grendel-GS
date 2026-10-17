@@ -17,10 +17,10 @@ import sys
 # and backward renderCUDA have the same name; they're told apart by their
 # signatures (the backward one takes const float* as 5th argument).
 CATEGORIES = [
-    ("render backward", r"^void renderCUDA<.*>\(const uint2 \*, const unsigned int \*, int, int, const float \*,|raster_backward_kernel"),
-    ("render forward", r"renderCUDA|raster_forward_kernel"),
-    ("binning + sort", r"duplicateWithKeys|duplicate_with_keys|RadixSort|identifyTileRanges|tile_range_kernel|get_allocate_size|updateTileTouched|get_n_render|checkFrustum|DeviceScan|DeviceReduce"),
-    ("preprocess fwd+bwd", r"preprocessCUDA|computeCov2DCUDA|activate_(forward|backward)|create_cov2d|create_transform_matrix|jacobian_rayspace|world2ndc|sh2rgb|eigh_and_inv|inv_2x2|mvp_|pack_forward_params|unpack_gradient|frustum_culling|sparse_scatter|compact"),
+    ("render backward", r"^void renderCUDA<.*>\(const uint2 \*, const unsigned int \*, int, int, const float \*,|raster_backward_kernel|rasterize_to_pixels_bwd"),
+    ("render forward", r"renderCUDA|raster_forward_kernel|rasterize_to_pixels_fwd"),
+    ("binning + sort", r"duplicateWithKeys|duplicate_with_keys|RadixSort|identifyTileRanges|tile_range_kernel|get_allocate_size|updateTileTouched|get_n_render|checkFrustum|DeviceScan|DeviceReduce|isect_tiles|isect_offset_encode"),
+    ("preprocess fwd+bwd", r"preprocessCUDA|computeCov2DCUDA|activate_(forward|backward)|create_cov2d|create_transform_matrix|jacobian_rayspace|world2ndc|sh2rgb|eigh_and_inv|inv_2x2|mvp_|pack_forward_params|unpack_gradient|frustum_culling|sparse_scatter|compact|fully_fused_projection|compute_sh_|quat_scale_to_covar|persp_proj|world_to_cam"),
     ("loss (SSIM + L1)", r"conv_depthwise2d|fusedssim|fusedl1ssim"),
     ("optimizer", r"multi_tensor_apply|adam"),
     ("communication", r"nccl"),

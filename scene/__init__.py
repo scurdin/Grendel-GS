@@ -169,6 +169,8 @@ class Scene:
                     self.model_path, "point_cloud", "iteration_" + str(self.loaded_iter)
                 )
             )
+        elif getattr(args, "init_ply_folder", ""):
+            self.gaussians.load_ply(args.init_ply_folder)
         elif hasattr(args, "load_ply_path"):
             self.gaussians.load_ply(args.load_ply_path)
         else:

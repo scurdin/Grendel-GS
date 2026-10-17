@@ -1280,6 +1280,11 @@ def render_final(batched_screenspace_pkg, batched_strategies, tile_size=16):
                     cuda_args=cuda_args,
                 )
             )
+            if utils.get_args().log_render_work:
+                # pairs per tile and last contributor per pixel, summed on the
+                # GPU; train_internal writes them after the step's final sync
+                cuda_args["stats_collector"]["n_pairs"] = n_render.to(torch.int64).sum()
+                cuda_args["stats_collector"]["n_contrib"] = n_contrib.to(torch.int64).sum()
         batched_rendered_image.append(rendered_image)
         batched_compute_locally.append(compute_locally)
 
@@ -1358,6 +1363,14 @@ def gsplat_render_final(batched_screenspace_pkg, batched_strategies, tile_size=1
             torch.unbind(rendered_images.permute(0, 3, 1, 2), dim=0)
         )
         batched_compute_locally = []
+
+        if utils.get_args().log_render_work:
+            # Gaussian-tile pairs per camera: the intersections are sorted by
+            # camera, and isect_offsets holds each tile's first index
+            starts = isect_offsets.reshape(B, -1)[:, 0].to(torch.int64)
+            ends = torch.cat([starts[1:], starts.new_tensor([flatten_ids.numel()])])
+            for cam_id, cuda_args in enumerate(batched_cuda_args):
+                cuda_args["stats_collector"]["n_pairs"] = ends[cam_id] - starts[cam_id]
 
         for strategy, cuda_args in zip(batched_strategies, batched_cuda_args):
             compute_locally = strategy.get_compute_locally()

@@ -38,6 +38,9 @@ export OUT=/capstor/scratch/cscs/scurdin/output/profile_grendel_rubble_$SLURM_JO
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 # Phases to run, e.g. `sbatch --export=ALL,PHASES=C profile_rubble.sbatch`
 export PHASES=${PHASES:-A B C}
+# Rasterizer backend: default or gsplat, e.g.
+# `sbatch --export=ALL,PHASES=A,BACKEND=gsplat profile_rubble.sbatch`
+export BACKEND=${BACKEND:-default}
 mkdir -p $OUT
 
 test -d $DATA/sparse/0
@@ -50,7 +53,7 @@ ncu --version
 export COMMON="-s $DATA --llffhold 83 --eval
     --densify_until_iter 50000 --densify_grad_threshold 0.0001 --percent_dense 0.002
     --opacity_reset_interval 9000 --lr_scale_mode sqrt
-    --start_checkpoint $CKPT
+    --start_checkpoint $CKPT --backend $BACKEND
     --test_iterations 999999999 --log_interval 1000"
 
 srun -u bash <<'EOF'
