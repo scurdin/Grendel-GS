@@ -27,7 +27,7 @@ export DATA=/capstor/scratch/cscs/scurdin/data/rubble/rubble-colmap
 export MODE=${MODE:-threshold}
 export BUDGET=${BUDGET:-32000000}
 export ITERS=${ITERS:-200000}
-export SCHEDULE=${SCHEDULE:-taming}
+export SCHEDULE=${SCHEDULE:-linear}
 TAG=$MODE; [ $MODE = budget ] && TAG=budget$((BUDGET / 1000000))M_$SCHEDULE
 [ $ITERS != 200000 ] && TAG=${TAG}_$((ITERS / 1000))k
 export OUT=/capstor/scratch/cscs/scurdin/output/rubble_fast_${TAG}_$SLURM_JOB_ID

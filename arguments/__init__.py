@@ -134,7 +134,9 @@ class OptimizationParams(ParamGroup):
         # Otherwise densification adds the top-scoring Gaussians to follow
         # taming-3dgs's count schedule up to this budget at densify_until_iter.
         self.budget = 0.0
-        self.budget_schedule = "taming"  # "taming" (concave) or "linear"
+        # "linear" or "taming" (Eq. 2, concave): on Rubble at 32M, linear 27.74
+        # test PSNR, taming 27.21, threshold rule 27.56 (jobs 5078276, 5078033, 5078032)
+        self.budget_schedule = "linear"
         # fast backend: Adam only on Gaussians with a tile this step
         self.sparse_adam = False
         self.lr_scale_mode = "sqrt"  # can be "linear", "sqrt", or "accumu"

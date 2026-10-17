@@ -618,3 +618,20 @@ Per step and GPU:
   state moved the model by about one LR per step and cut pairs 3x within
   200 steps. Discarded; splitting and merging checkpoints now keeps Adam's
   moments (`utils/general_utils.py`).
+
+### Full training on Rubble (EXP 7 arguments, 1 node, 200k images)
+
+| | Test PSNR | Gaussians | Training time | Job |
+|---|---|---|---|---|
+| default backend | 27.50 | 31,890,301 | 3h57m | 4950985 |
+| fast, threshold rule | 27.56 | 32,276,311 | 44.8 min | 5078032 |
+| fast, `--budget 32e6`, taming schedule | 27.21 | 32,000,000 | 45.0 min | 5078033 |
+| fast, `--budget 32e6`, linear schedule | **27.74** | **32,000,000** | 42.2 min | 5078276 |
+| *default backend, 4 nodes* | *27.71* | *31,985,136* | *76 min* | *4950519* |
+
+- 5.3x faster than the default backend on the same node; faster than the
+  default on 4 nodes.
+- Taming's front-loaded schedule (Eq. 2) with the plain gradient score
+  over-densifies early: 1.4x the threshold run's count at 7k images and
+  1 dB lower PSNR, 0.35 dB lower at the end. Linear is now the default.
+- Expect ±0.2-0.3 dB between runs on this 21-view test set (insights.md).
