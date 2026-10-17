@@ -549,6 +549,7 @@ Per step and GPU:
 | | ms per step | images/s | Peak memory per GPU | Job |
 |---|---|---|---|---|
 | 1 GPU, bsz 1 | 76.4 | 13.1 | 37 GB | 5077972 |
+| 1 GPU, bsz 1, `--sparse_adam` | 56.9 | 17.6 | — | 5078374 |
 | 1 GPU, bsz 16 | 702 | 22.8 | 63 GB | 5078101 |
 | 4 GPUs, bsz 16 | 191.6-193.6 | 83 | ~20 GB | 5077972, 5078101 |
 | 8 GPUs, bsz 16, uniform | 124.8 | 128 | — | 5078102 |
@@ -560,7 +561,15 @@ Per step and GPU:
 
 - Speedup at bsz 16 over 1 GPU: 3.6x on 4 GPUs, 5.6x on 8, 9.2x on 16.
 - 1 GPU, bsz 1: 1.6x LiteGS. Fused Adam over all 32M Gaussians is 22 of
-  72 ms of kernel time; LiteGS updates only visible chunks (3.5 ms).
+  72 ms of kernel time; LiteGS updates only visible chunks (3.5 ms). With
+  `--sparse_adam` (rows with a tile this step; others keep parameters and
+  moments, as in LiteGS and taming-3dgs): 56.9 ms, 1.18x LiteGS, test PSNR
+  26.47 against 26.42 after the same 500 steps. Off by default: it changes
+  the optimizer.
+- Restarting from the bsz-16 checkpoint at bsz 1 needs `--fresh_optimizer`:
+  its Adam moments (betas 0.9^16 / 0.999^16, batch-averaged gradients) made
+  bsz-1 steps too large (26.4 → 24.0 dB in 500 steps, job 5078337). All
+  bsz-1 numbers here start with empty Adam state, as the default backend's.
 - 4 GPUs: 48 GPU-ms per image, as LiteGS on one GPU. ~20M Gaussian-tile pairs
   per image against 113M with 3-sigma bounds.
 - Kernel time per step on rank 0 at 4 GPUs (179 ms): raster backward 71,
