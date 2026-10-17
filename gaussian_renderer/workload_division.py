@@ -905,39 +905,49 @@ def start_strategy_final(batched_cameras, strategy_history):
                 division_pos[i] + args.border_divpos_coeff < division_pos[i + 1]
             ), "Each part between division_pos must be large enough."
 
-        batched_strategies = []
-        gpuid2tasks = [
-            [] for _ in range(utils.DEFAULT_GROUP.size())
-        ]  # map from gpuid to a list of tasks (camera_id, tile_l, tile_r) it should do.
-        for idx, camera in enumerate(batched_cameras):
-            offset = idx * n_tiles_per_image
+        batched_strategies, gpuid2tasks = strategies_from_division_pos(
+            batched_cameras, division_pos
+        )
+    return batched_strategies, gpuid2tasks
 
-            gpu_for_this_camera = []
-            gpu_for_this_camera_tilelr = []
-            for gpu_id in range(utils.DEFAULT_GROUP.size()):
-                gpu_tile_l, gpu_tile_r = division_pos[gpu_id], division_pos[gpu_id + 1]
-                if gpu_tile_r <= offset or offset + n_tiles_per_image <= gpu_tile_l:
-                    continue
-                gpu_for_this_camera.append(gpu_id)
-                local_tile_l, local_tile_r = (
-                    max(gpu_tile_l, offset) - offset,
-                    min(gpu_tile_r, offset + n_tiles_per_image) - offset,
-                )
-                gpu_for_this_camera_tilelr.append((local_tile_l, local_tile_r))
-                gpuid2tasks[gpu_id].append((idx, local_tile_l, local_tile_r))
 
-            ws_for_this_camera = len(gpu_for_this_camera)
-            division_pos_for_this_viewpoint = [0] + [
-                tilelr[1] for tilelr in gpu_for_this_camera_tilelr
-            ]
-            strategy = DivisionStrategyFinal(
-                camera,
-                ws_for_this_camera,
-                gpu_for_this_camera,
-                division_pos_for_this_viewpoint,
-                gpu_for_this_camera_tilelr,
+def strategies_from_division_pos(batched_cameras, division_pos):
+    """Per-camera strategies and per-GPU tasks (camera_id, tile_l, tile_r) from
+    split points over the batch's concatenated tile rows."""
+    n_tiles_per_image = utils.TILE_Y
+    batched_strategies = []
+    gpuid2tasks = [
+        [] for _ in range(utils.DEFAULT_GROUP.size())
+    ]  # map from gpuid to a list of tasks (camera_id, tile_l, tile_r) it should do.
+    for idx, camera in enumerate(batched_cameras):
+        offset = idx * n_tiles_per_image
+
+        gpu_for_this_camera = []
+        gpu_for_this_camera_tilelr = []
+        for gpu_id in range(utils.DEFAULT_GROUP.size()):
+            gpu_tile_l, gpu_tile_r = division_pos[gpu_id], division_pos[gpu_id + 1]
+            if gpu_tile_r <= offset or offset + n_tiles_per_image <= gpu_tile_l:
+                continue
+            gpu_for_this_camera.append(gpu_id)
+            local_tile_l, local_tile_r = (
+                max(gpu_tile_l, offset) - offset,
+                min(gpu_tile_r, offset + n_tiles_per_image) - offset,
             )
-            batched_strategies.append(strategy)
+            gpu_for_this_camera_tilelr.append((local_tile_l, local_tile_r))
+            gpuid2tasks[gpu_id].append((idx, local_tile_l, local_tile_r))
+
+        ws_for_this_camera = len(gpu_for_this_camera)
+        division_pos_for_this_viewpoint = [0] + [
+            tilelr[1] for tilelr in gpu_for_this_camera_tilelr
+        ]
+        strategy = DivisionStrategyFinal(
+            camera,
+            ws_for_this_camera,
+            gpu_for_this_camera,
+            division_pos_for_this_viewpoint,
+            gpu_for_this_camera_tilelr,
+        )
+        batched_strategies.append(strategy)
     return batched_strategies, gpuid2tasks
 
 

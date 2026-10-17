@@ -74,7 +74,7 @@ class AuxiliaryParams(ParamGroup):
         self.log_folder = "/tmp/gaussian_splatting"
         self.log_interval = 250
         self.llffhold = 8
-        self.backend = "default" # "default", "gsplat"
+        self.backend = "default" # "default", "gsplat", "fast"
         super().__init__(parser, "Loading Parameters", sentinel)
 
     def extract(self, args):
@@ -129,6 +129,10 @@ class OptimizationParams(ParamGroup):
         self.opacity_reset_until_iter = -1
         self.random_background = False
         self.min_opacity = 0.005
+        # Final Gaussian count (fast backend). 0: Grendel's gradient threshold.
+        # Otherwise densification adds the top-scoring Gaussians to follow
+        # taming-3dgs's count schedule up to this budget at densify_until_iter.
+        self.budget = 0.0
         self.lr_scale_mode = "sqrt"  # can be "linear", "sqrt", or "accumu"
         # How Adam betas are adjusted for bsz in "sqrt" mode: "pow" (beta**bsz, main)
         # or "linear" (max(0.5, 1 - (1 - beta) * bsz), the rule on the neurips
@@ -145,6 +149,11 @@ class DistributionParams(ParamGroup):
         self.heuristic_decay = 0.0
         self.no_heuristics_update = False
         self.border_divpos_coeff = 1.0
+        # Image split for the fast backend: "pairs" balances this step's
+        # Gaussian-tile pairs per tile row (plus balance_tile_cost per tile,
+        # in units of pairs, for per-pixel work); "uniform" splits rows evenly.
+        self.balance = "pairs"
+        self.balance_tile_cost = 100.0
         self.adjust_strategy_warmp_iterations = -1
         self.save_strategy_history = False
 

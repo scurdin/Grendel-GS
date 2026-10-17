@@ -1,0 +1,291 @@
+"""The "fast" backend: Grendel's image-space distribution on sparse pairs.
+
+Per step, on each GPU:
+1. Project the local Gaussian shard onto all B cameras of the batch as packed
+   (camera, Gaussian) pairs. Memory and work scale with visible pairs, not
+   with B x N.
+2. Bound each pair by the ellipse where its alpha reaches 1/255 and count its
+   tiles per tile row exactly. Pairs without tiles are dropped. The per-row
+   counts of all GPUs, summed with one all-reduce, are the cost of every tile
+   row in this step; the image split balances them (``--balance pairs``).
+3. Send each pair to the GPUs owning its rows: one gather and one
+   all_to_all_single (backward: one all_to_all_single and one index_add).
+4. Render each GPU's bands of rows with gsplat's warp-reduced rasterizer, and
+   compute the loss on the bands with fused SSIM.
+"""
+
+import math
+
+import torch
+import torch.distributed as dist
+from gsplat import fully_fused_projection, isect_offset_encode, rasterize_to_pixels
+
+import grendel_fast
+import utils.general_utils as utils
+from gaussian_renderer.workload_division import strategies_from_division_pos
+
+TILE = 16
+
+
+class _AllToAll(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, send_counts, recv_counts):
+        ctx.send_counts, ctx.recv_counts = send_counts, recv_counts
+        out = x.new_empty((sum(recv_counts),) + x.shape[1:])
+        dist.all_to_all_single(
+            out, x.contiguous(), recv_counts, send_counts, group=utils.DEFAULT_GROUP
+        )
+        return out
+
+    @staticmethod
+    def backward(ctx, g):
+        out = g.new_empty((sum(ctx.send_counts),) + g.shape[1:])
+        dist.all_to_all_single(
+            out, g.contiguous(), ctx.send_counts, ctx.recv_counts,
+            group=utils.DEFAULT_GROUP,
+        )
+        return out, None, None
+
+
+def all_to_all(x, send_counts, recv_counts, differentiable):
+    if differentiable:
+        return _AllToAll.apply(x, send_counts, recv_counts)
+    out = x.new_empty((sum(recv_counts),) + x.shape[1:])
+    dist.all_to_all_single(
+        out, x.contiguous(), recv_counts, send_counts, group=utils.DEFAULT_GROUP
+    )
+    return out
+
+
+def camera_matrices(cameras):
+    Ks, viewmats = [], []
+    for cam in cameras:
+        fx = cam.image_width / (2 * math.tan(cam.FoVx * 0.5))
+        fy = cam.image_height / (2 * math.tan(cam.FoVy * 0.5))
+        Ks.append(
+            torch.tensor(
+                [[fx, 0, cam.image_width / 2.0], [0, fy, cam.image_height / 2.0], [0, 0, 1]],
+                device="cuda",
+            )
+        )
+        viewmats.append(cam.world_view_transform.transpose(0, 1))
+    campos = torch.stack([cam.camera_center for cam in cameras]).contiguous()
+    return torch.stack(Ks), torch.stack(viewmats), campos
+
+
+def preprocess(cameras, pc, mode="train"):
+    """Steps 1-2 on the local shard. Returns the pairs that touch a tile."""
+    timers = utils.get_timers()
+    B = len(cameras)
+    H, W = utils.IMG_H, utils.IMG_W
+    Ks, viewmats, campos = camera_matrices(cameras)
+
+    if timers is not None:
+        timers.start("forward_preprocess_gaussians")
+    means = pc.get_xyz
+    cids, gids, _, means2d, depths, conics, _ = fully_fused_projection(
+        means, None, pc.get_rotation, pc.get_scaling, viewmats, Ks, W, H,
+        packed=True,
+    )
+    opac = pc.get_opacity.squeeze(1)[gids]
+    with torch.no_grad():
+        n_tiles, rows, hist = grendel_fast.tile_rows_and_hist(
+            means2d.detach(), conics.detach(), opac.detach(), cids, B, TILE,
+            utils.TILE_X, utils.TILE_Y,
+        )
+        keep = (n_tiles > 0).nonzero().squeeze(1)
+    pkg = {
+        "B": B,
+        "visible_gids": gids,  # all pairs in the frustum, for densification
+        "cids": cids[keep],
+        "gids": gids[keep],
+        "rows": rows[keep],
+        "means2d": means2d[keep],
+        "conics": conics[keep],
+        "depths": depths[keep].detach(),
+        "opacities": opac[keep],
+        "row_hist": hist,
+    }
+    if mode == "train":
+        pkg["means2d"].retain_grad()
+    pkg["colors"] = torch.clamp_min(
+        grendel_fast.sh_colors(
+            pc.active_sh_degree, pkg["gids"], pkg["cids"], means, campos,
+            pc._features_dc, pc._features_rest,
+        ),
+        0.0,
+    )
+    if timers is not None:
+        timers.stop("forward_preprocess_gaussians")
+    return pkg
+
+
+def split_rows(cost, world_size, min_rows):
+    """Split points over the concatenated rows with equal cost per part, each
+    part at least min_rows rows long."""
+    n = cost.numel()
+    prefix = torch.cumsum(cost.double(), 0)
+    targets = torch.arange(1, world_size, device=cost.device) * (prefix[-1] / world_size)
+    pos = [0] + torch.searchsorted(prefix, targets, right=True).cpu().tolist() + [n]
+    # snap points within one row of an image border to it, as Grendel does,
+    # then enforce the minimum part size from both ends
+    for i in range(1, world_size):
+        r = pos[i] % utils.TILE_Y
+        if r <= 1:
+            pos[i] -= r
+        elif r >= utils.TILE_Y - 1:
+            pos[i] += utils.TILE_Y - r
+    for i in range(1, world_size):
+        pos[i] = max(pos[i], pos[i - 1] + min_rows)
+    for i in range(world_size - 1, 0, -1):
+        pos[i] = min(pos[i], pos[i + 1] - min_rows)
+    return pos
+
+
+def division(cameras, pkg, balance=None):
+    """Image split from the summed per-row tile counts of this step."""
+    args = utils.get_args()
+    balance = balance or args.balance
+    world_size = utils.DEFAULT_GROUP.size()
+    hist = pkg["row_hist"].to(torch.int64)
+    if world_size > 1:
+        dist.all_reduce(hist, op=dist.ReduceOp.SUM, group=utils.DEFAULT_GROUP)
+    pkg["global_row_hist"] = hist
+    if balance == "pairs":
+        cost = hist.flatten().double() + args.balance_tile_cost * utils.TILE_X
+    elif balance == "uniform":
+        cost = torch.ones(hist.numel(), device="cuda", dtype=torch.float64)
+    else:
+        raise ValueError(f"unknown --balance {balance}")
+    pos = split_rows(cost, world_size, min_rows=2) if world_size > 1 else [0, hist.numel()]
+    pkg["division_pos"] = pos
+    return strategies_from_division_pos(cameras, pos)
+
+
+def all2all_and_render(pkg, gpuid2tasks, background):
+    """Steps 3-4: route pairs to row owners and render the local bands.
+    Returns a list of (camera index, first tile row, band image [3, h, W])."""
+    timers = utils.get_timers()
+    world_size = utils.DEFAULT_GROUP.size()
+    H, W = utils.IMG_H, utils.IMG_W
+    payload = torch.cat(
+        [pkg["means2d"], pkg["conics"], pkg["colors"], pkg["opacities"][:, None]], 1
+    )
+    aux = torch.stack([pkg["depths"], pkg["cids"].float()], 1)
+
+    if world_size > 1:
+        if timers is not None:
+            timers.start("forward_all_to_all_communication")
+        div = torch.tensor(pkg["division_pos"], device="cuda")
+        first = pkg["cids"] * utils.TILE_Y + pkg["rows"][:, 0]
+        last = pkg["cids"] * utils.TILE_Y + pkg["rows"][:, 1] - 1
+        lo = torch.searchsorted(div, first, right=True) - 1
+        hi = torch.searchsorted(div, last, right=True) - 1
+        n_dest = hi - lo + 1
+        src = torch.repeat_interleave(torch.arange(len(lo), device="cuda"), n_dest)
+        start = torch.cumsum(n_dest, 0) - n_dest
+        dest = lo[src] + torch.arange(len(src), device="cuda") - start[src]
+        order = torch.argsort(dest, stable=True)
+        send_idx = src[order]
+        send_counts = torch.bincount(dest, minlength=world_size)
+        recv_counts = torch.empty_like(send_counts)
+        dist.all_to_all_single(recv_counts, send_counts, group=utils.DEFAULT_GROUP)
+        send_counts, recv_counts = send_counts.tolist(), recv_counts.tolist()
+        pkg["send_counts"] = send_counts
+        payload = all_to_all(payload[send_idx], send_counts, recv_counts, True)
+        aux = all_to_all(aux[send_idx], send_counts, recv_counts, False)
+        if timers is not None:
+            timers.stop("forward_all_to_all_communication")
+
+    # every GPU owns at least min_rows rows, so every GPU's loss depends on
+    # the received pairs and all of them join the all-to-all's backward
+    tasks = gpuid2tasks[utils.DEFAULT_GROUP.rank()]
+    assert len(tasks) > 0, "each GPU must render at least one band"
+    if timers is not None:
+        timers.start("forward_render_gaussians")
+    C = len(tasks)
+    cam_map = torch.full((pkg["B"],), -1, dtype=torch.int64, device="cuda")
+    cam_map[torch.tensor([t[0] for t in tasks], device="cuda")] = torch.arange(C, device="cuda")
+    lcids = cam_map[aux[:, 1].long()]
+    band_rows = torch.tensor([t[2] - t[1] for t in tasks], dtype=torch.int32, device="cuda")
+    band_y0 = torch.tensor([t[1] * TILE for t in tasks], dtype=torch.float32, device="cuda")
+    band_h = [min(t[2] * TILE, H) - t[1] * TILE for t in tasks]
+    tiles_h = max(t[2] - t[1] for t in tasks)
+
+    means2d, conics, colors, opac = torch.split(payload, [2, 3, 3, 1], dim=1)
+    shift = torch.zeros_like(means2d)
+    shift[:, 1] = band_y0[lcids]
+    means2d = means2d - shift
+    opac = opac.squeeze(1)
+    _, isect_ids, flatten_ids = grendel_fast.isect_tiles_accu(
+        means2d.detach(), conics.detach(), opac.detach(), aux[:, 0].contiguous(),
+        lcids, C, TILE, utils.TILE_X, tiles_h, row_limits=band_rows,
+    )
+    offsets = isect_offset_encode(isect_ids, C, utils.TILE_X, tiles_h)
+    masks = (
+        torch.arange(tiles_h, device="cuda")[None, :, None] < band_rows[:, None, None]
+    ).expand(C, tiles_h, utils.TILE_X)
+    bg = None if background is None else background[None].repeat(C, 1)
+    render, _ = rasterize_to_pixels(
+        means2d, conics, colors, opac, W, tiles_h * TILE, TILE, offsets,
+        flatten_ids, backgrounds=bg, masks=masks, packed=True,
+    )
+    pkg["n_isects"] = flatten_ids.numel()
+    bands = [
+        (t[0], t[1], render[i, : band_h[i]].permute(2, 0, 1)) for i, t in enumerate(tasks)
+    ]
+    if timers is not None:
+        timers.stop("forward_render_gaussians")
+    return bands
+
+
+def loss(bands, cameras):
+    """Grendel's per-band L1 and SSIM sums over the full image's pixel count.
+    Returns the summed loss and [Ll1, ssim] per camera (0 if not local)."""
+    args = utils.get_args()
+    timers = utils.get_timers()
+    if timers is not None:
+        timers.start("loss_computation")
+    norm = utils.get_num_pixels() * 3
+    losses = [[0.0, 0.0] for _ in cameras]
+    loss_sum = 0.0
+    for k, _, img in bands:
+        gt = torch.clamp(cameras[k].original_image / 255.0, 0.0, 1.0)
+        Ll1 = torch.abs(img - gt).sum() / norm
+        ssim = grendel_fast.ssim_map(img[None], gt[None]).sum() / norm
+        loss_sum = loss_sum + (1.0 - args.lambda_dssim) * Ll1 + args.lambda_dssim * (1.0 - ssim)
+        losses[k] = [Ll1, ssim]
+    if not torch.is_tensor(loss_sum):  # no local bands
+        loss_sum = torch.zeros((), device="cuda", requires_grad=True)
+    if timers is not None:
+        timers.stop("loss_computation")
+    return loss_sum * args.lr_scale_loss, losses
+
+
+@torch.no_grad()
+def render_full_images(cameras, pc, background):
+    """Full images on every GPU, for evaluation."""
+    pkg = preprocess(cameras, pc, mode="test")
+    _, gpuid2tasks = division(cameras, pkg)
+    bands = all2all_and_render(pkg, gpuid2tasks, background)
+    images = [
+        torch.zeros((3, utils.IMG_H, utils.IMG_W), device="cuda") for _ in cameras
+    ]
+    for k, row0, img in bands:
+        images[k][:, row0 * TILE : row0 * TILE + img.shape[1]] = img
+    if utils.DEFAULT_GROUP.size() > 1:
+        for img in images:
+            dist.all_reduce(img, op=dist.ReduceOp.SUM, group=utils.DEFAULT_GROUP)
+    return images
+
+
+@torch.no_grad()
+def add_densification_stats(gaussians, pkg):
+    g = pkg["means2d"].grad
+    if g is None:
+        return
+    scale = torch.tensor([utils.IMG_W * 0.5, utils.IMG_H * 0.5], device="cuda")
+    norms = torch.norm(g * scale, dim=-1, keepdim=True)
+    gaussians.xyz_gradient_accum.index_add_(0, pkg["gids"], norms)
+    vis = pkg["visible_gids"]
+    gaussians.denom.index_add_(0, vis, torch.ones((len(vis), 1), device="cuda"))

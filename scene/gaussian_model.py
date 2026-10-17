@@ -289,7 +289,11 @@ class GaussianModel:
             },
         ]
 
-        self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15)
+        # fused: one kernel per group instead of PyTorch's foreach launches
+        # (44 ms per step at 32M Gaussians on one GH200; profiling.md)
+        self.optimizer = torch.optim.Adam(
+            l, lr=0.0, eps=1e-15, fused=args.backend == "fast"
+        )
         # self.optimizer = torch.optim.SGD(l, lr=0.0, momentum=0.1)
 
         bsz = utils.get_args().bsz
@@ -611,6 +615,18 @@ class GaussianModel:
         catted_opacity = np.concatenate(catted_opacity, axis=0)
         catted_scaling = np.concatenate(catted_scaling, axis=0)
         catted_rotation = np.concatenate(catted_rotation, axis=0)
+
+        # With distributed Gaussians, keep this rank's 1/world_size share
+        # (strided, so any saved world size loads on any other).
+        group = self.group_for_redistribution()
+        if group.size() > 1:
+            share = slice(group.rank(), None, group.size())
+            catted_xyz = catted_xyz[share]
+            catted_features_dc = catted_features_dc[share]
+            catted_features_rest = catted_features_rest[share]
+            catted_opacity = catted_opacity[share]
+            catted_scaling = catted_scaling[share]
+            catted_rotation = catted_rotation[share]
 
         self._xyz = nn.Parameter(
             torch.tensor(catted_xyz, dtype=torch.float, device="cuda").requires_grad_(
@@ -938,7 +954,9 @@ class GaussianModel:
             torch.max(self.get_scaling, dim=1).values
             > self.percent_dense * scene_extent,
         )
+        self.split_points(selected_pts_mask, N)
 
+    def split_points(self, selected_pts_mask, N=2):
         stds = self.get_scaling[selected_pts_mask].repeat(N, 1)
         means = torch.zeros((stds.size(0), 3), device="cuda")
         samples = torch.normal(mean=means, std=stds)
@@ -988,7 +1006,9 @@ class GaussianModel:
             torch.max(self.get_scaling, dim=1).values
             <= self.percent_dense * scene_extent,
         )
+        self.clone_points(selected_pts_mask)
 
+    def clone_points(self, selected_pts_mask):
         utils.get_log_file().write(
             "Number of cloned gaussians: {}\n".format(selected_pts_mask.sum().item())
         )
@@ -1049,6 +1069,51 @@ class GaussianModel:
             )
         self.prune_points(prune_mask)
 
+        torch.cuda.empty_cache()
+
+    def densify_and_prune_budget(self, target, min_opacity, extent, max_screen_size):
+        """Prune, then grow the total count over all ranks to `target`.
+
+        Gaussians are spread randomly over the ranks, so each rank adds an
+        equal share, picking its highest densification scores (mean view-space
+        gradient) regardless of any threshold. Each pick adds one Gaussian: a
+        clone if small, a split (two replace one) if large. The count right
+        after the step is the target, so the last step reaches the budget.
+        """
+        prune_mask = (self.get_opacity < min_opacity).squeeze(1)
+        if max_screen_size:
+            prune_mask |= self.get_scaling.max(dim=1).values > 0.1 * extent
+        self.prune_points(prune_mask)
+
+        group = self.group_for_redistribution()
+        n = torch.tensor([self.get_xyz.shape[0]], device="cuda", dtype=torch.int64)
+        if group.size() > 1:
+            torch.distributed.all_reduce(n, group=group)
+        n_total = n.item()
+        add = max(0, int(target) - n_total)
+        local_add = add // group.size() + (1 if group.rank() < add % group.size() else 0)
+
+        grads = (self.xyz_gradient_accum / self.denom).squeeze(1)
+        grads[grads.isnan()] = 0.0
+        local_add = min(local_add, int((grads > 0).sum().item()))
+        if local_add > 0:
+            selected = torch.zeros_like(grads, dtype=torch.bool)
+            selected[torch.topk(grads, local_add, sorted=False).indices] = True
+            small = (
+                torch.max(self.get_scaling, dim=1).values
+                <= self.percent_dense * extent
+            )
+            split_mask = selected & ~small
+            self.clone_points(selected & small)
+            n_after_clone = self.get_xyz.shape[0]
+            padded = torch.zeros(n_after_clone, dtype=torch.bool, device="cuda")
+            padded[: split_mask.shape[0]] = split_mask
+            self.split_points(padded)
+        utils.get_log_file().write(
+            "budget densification: target {}, after pruning {} (-{} local), added {} local\n".format(
+                int(target), n_total, int(prune_mask.sum().item()), local_add
+            )
+        )
         torch.cuda.empty_cache()
 
     def add_densification_stats(

@@ -27,7 +27,8 @@ from utils.timer import Timer, End2endTimer
 from tqdm import tqdm
 from utils.image_utils import psnr
 import torch.distributed as dist
-from densification import densification, gsplat_densification
+from densification import densification, gsplat_densification, fast_densification
+from gaussian_renderer import fast
 
 
 def training(dataset_args, opt_args, pipe_args, args, log_file):
@@ -73,7 +74,7 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
 
     # Init background
     background = None
-    if args.backend == "gsplat":
+    if args.backend in ("gsplat", "fast"):
         bg_color = [1, 1, 1] if dataset_args.white_background else None
     else:
         bg_color = [1, 1, 1] if dataset_args.white_background else [0, 0, 0]
@@ -157,22 +158,39 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
         else:
             batched_cameras = train_dataset.get_batched_cameras(args.bsz)
 
-        with torch.no_grad():
-            # Prepare Workload division strategy
-            timers.start("prepare_strategies")
-            batched_strategies, gpuid2tasks = start_strategy_final(
-                batched_cameras, strategy_history
-            )
-            timers.stop("prepare_strategies")
+        if args.backend != "fast":
+            with torch.no_grad():
+                # Prepare Workload division strategy
+                timers.start("prepare_strategies")
+                batched_strategies, gpuid2tasks = start_strategy_final(
+                    batched_cameras, strategy_history
+                )
+                timers.stop("prepare_strategies")
 
-            # Load ground-truth images to GPU
-            timers.start("load_cameras")
-            load_camera_from_cpu_to_all_gpu(
-                batched_cameras, batched_strategies, gpuid2tasks
-            )
-            timers.stop("load_cameras")
+                # Load ground-truth images to GPU
+                timers.start("load_cameras")
+                load_camera_from_cpu_to_all_gpu(
+                    batched_cameras, batched_strategies, gpuid2tasks
+                )
+                timers.stop("load_cameras")
 
-        if args.backend == "gsplat":
+        if args.backend == "fast":
+            # The split depends on this step's pairs, so project first.
+            fast_pkg = fast.preprocess(batched_cameras, gaussians, mode="train")
+            with torch.no_grad():
+                timers.start("prepare_strategies")
+                batched_strategies, gpuid2tasks = fast.division(
+                    batched_cameras, fast_pkg
+                )
+                timers.stop("prepare_strategies")
+                timers.start("load_cameras")
+                load_camera_from_cpu_to_all_gpu(
+                    batched_cameras, batched_strategies, gpuid2tasks
+                )
+                timers.stop("load_cameras")
+            bands = fast.all2all_and_render(fast_pkg, gpuid2tasks, background)
+            batch_statistic_collector = None
+        elif args.backend == "gsplat":
             batched_screenspace_pkg = (
                 gsplat_distributed_preprocess3dgs_and_all2all_final(
                     batched_cameras,
@@ -207,13 +225,16 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
                 for cuda_args in batched_screenspace_pkg["batched_cuda_args"]
             ]
 
-        loss_sum, batched_losses = batched_loss_computation(
-            batched_image,
-            batched_cameras,
-            batched_compute_locally,
-            batched_strategies,
-            batch_statistic_collector,
-        )
+        if args.backend == "fast":
+            loss_sum, batched_losses = fast.loss(bands, batched_cameras)
+        else:
+            loss_sum, batched_losses = batched_loss_computation(
+                batched_image,
+                batched_cameras,
+                batched_compute_locally,
+                batched_strategies,
+                batch_statistic_collector,
+            )
 
         timers.start("backward")
         loss_sum.backward()
@@ -223,14 +244,15 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
         with torch.no_grad():
             # Adjust workload division strategy.
             globally_sync_for_timer()
-            timers.start("finish_strategy_final")
-            finish_strategy_final(
-                batched_cameras,
-                strategy_history,
-                batched_strategies,
-                batch_statistic_collector,
-            )
-            timers.stop("finish_strategy_final")
+            if args.backend != "fast":  # fast balances from this step's pairs
+                timers.start("finish_strategy_final")
+                finish_strategy_final(
+                    batched_cameras,
+                    strategy_history,
+                    batched_strategies,
+                    batch_statistic_collector,
+                )
+                timers.stop("finish_strategy_final")
 
             # Sync losses in the batch
             timers.start("sync_loss_and_log")
@@ -275,7 +297,9 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
             end2end_timers.start()
 
             # Densification
-            if args.backend == "gsplat":
+            if args.backend == "fast":
+                fast_densification(iteration, scene, gaussians, fast_pkg)
+            elif args.backend == "gsplat":
                 gsplat_densification(
                     iteration, scene, gaussians, batched_screenspace_pkg
                 )
@@ -363,7 +387,14 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
             nvtx.range_pop()
         if step_times_file is not None:
             step_times_file.write(f"{iteration} {time.time():.6f}\n")
-        if render_work_file is not None:
+        if render_work_file is not None and args.backend == "fast":
+            # per rank: pairs sent per destination, intersections rendered,
+            # and the global split
+            render_work_file.write(
+                f"{iteration} send {fast_pkg.get('send_counts', [])}"
+                f" isects {fast_pkg['n_isects']} div {fast_pkg['division_pos']}\n"
+            )
+        elif render_work_file is not None:
             for camera, stats in zip(batched_cameras, batch_statistic_collector):
                 if "n_pairs" in stats:
                     render_work_file.write(
@@ -456,7 +487,12 @@ def training_report(
                     load_camera_from_cpu_to_all_gpu_for_eval(
                         batched_cameras, batched_strategies, gpuid2tasks
                     )
-                    if backend == "gsplat":
+                    if backend == "fast":
+                        # already full images on every GPU
+                        batched_image = fast.render_full_images(
+                            batched_cameras, scene.gaussians, background
+                        )
+                    elif backend == "gsplat":
                         batched_screenspace_pkg = (
                             gsplat_distributed_preprocess3dgs_and_all2all_final(
                                 batched_cameras,
@@ -496,7 +532,7 @@ def training_report(
                                 dtype=torch.float32,
                             )
 
-                        if utils.DEFAULT_GROUP.size() > 1:
+                        if utils.DEFAULT_GROUP.size() > 1 and backend != "fast":
                             torch.distributed.all_reduce(
                                 image, op=dist.ReduceOp.SUM, group=utils.DEFAULT_GROUP
                             )
