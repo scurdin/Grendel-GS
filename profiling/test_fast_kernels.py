@@ -108,18 +108,35 @@ def render(m2d, con, col, op, ids_out, h_img, tiles_h, masks=None):
 
 leaves = [x.detach().requires_grad_(True) for x in (means2d, conics, colors, opac)]
 v_img = torch.randn(C, H, W, 3, device=dev)
-ref_ids = isect_tiles(means2d, radii, depths, 16, tw, th, packed=True, n_cameras=C,
+# 3-sigma radii cut high-opacity Gaussians short of alpha = 1/255 (3.33 sigma
+# at opacity 1), so the reference uses twice gsplat's radii: every tile a
+# pair can reach, and the same image if no needed tile is dropped
+ref_ids = isect_tiles(means2d, 2 * radii, depths, 16, tw, th, packed=True, n_cameras=C,
                       camera_ids=cids, gaussian_ids=gids)
+sigma3_ids = isect_tiles(means2d, radii, depths, 16, tw, th, packed=True, n_cameras=C,
+                         camera_ids=cids, gaussian_ids=gids)
 ours_ids = grendel_fast.isect_tiles_accu(means2d, conics, opac, depths, cids, C, 16, tw, th)
 img_ref = render(*leaves, ref_ids, H, th)
 g_ref = torch.autograd.grad((img_ref * v_img).sum(), leaves)
 img_ours = render(*leaves, ours_ids, H, th)
 g_ours = torch.autograd.grad((img_ours * v_img).sum(), leaves)
-print(f"pairs: 3-sigma {ref_ids[2].numel()}, opacity-aware {ours_ids[2].numel()} "
-      f"({ref_ids[2].numel() / max(1, ours_ids[2].numel()):.2f}x fewer)")
-check("image, opacity-aware vs 3-sigma tiles", img_ours, img_ref, 1e-5)
+img_3s = render(*leaves, sigma3_ids, H, th)
+print(f"pairs: 3-sigma {sigma3_ids[2].numel()}, opacity-aware {ours_ids[2].numel()} "
+      f"({sigma3_ids[2].numel() / max(1, ours_ids[2].numel()):.2f}x fewer); "
+      f"3-sigma image differs from the full one by up to {(img_3s - img_ref).abs().max():.2e}")
+check("image, opacity-aware vs all tiles", img_ours, img_ref, 1e-5)
 for name, a, b in zip(["means2d", "conics", "colors", "opacities"], g_ours, g_ref):
-    check(f"grad {name}, opacity-aware vs 3-sigma tiles", a, b, 1e-4)
+    check(f"grad {name}, opacity-aware vs all tiles", a, b, 1e-4)
+
+# 8x8 raster tiles (--raster_tile 8)
+ids8 = grendel_fast.isect_tiles_accu(means2d, conics, opac, depths, cids, C, 8,
+                                     math.ceil(W / 8), 2 * th)
+offs8 = isect_offset_encode(ids8[1], C, math.ceil(W / 8), 2 * th)
+img8, _ = rasterize_to_pixels(*leaves, W, H, 8, offs8, ids8[2], packed=True)
+g8 = torch.autograd.grad((img8 * v_img).sum(), leaves)
+print(f"pairs x pixels: 16x16 tiles {256 * ours_ids[2].numel()}, 8x8 tiles {64 * ids8[2].numel()}")
+check("image, 8x8 vs 16x16 raster tiles", img8, img_ours, 1e-5)
+check("grad means2d, 8x8 vs 16x16 raster tiles", g8[0], g_ours[0], 1e-4)
 
 tiles, rows, hist = grendel_fast.tile_rows_and_hist(means2d, conics, opac, cids, C, 16, tw, th)
 check("tiles per pair, count pass vs isect", tiles.double(), ours_ids[0].double(), 0)
@@ -137,7 +154,7 @@ band_ids = grendel_fast.isect_tiles_accu(
 offs = isect_offset_encode(band_ids[1], 1, tw, r1 - r0)
 band, _ = rasterize_to_pixels(means2d[k] - shift, conics[k], colors[k], opac[k], W,
                               (r1 - r0) * 16, 16, offs, band_ids[2], packed=True)
-check("band rows vs full image rows", band[0], img_ref[1, r0 * 16:r1 * 16], 1e-5)
+check("band rows vs full image rows", band[0], img_ours[1, r0 * 16:r1 * 16], 1e-5)
 
 # brute force: tiles holding a pixel centre with alpha >= 1/255, for 500 pairs
 sel = torch.randperm(len(gids), device=dev)[:500]

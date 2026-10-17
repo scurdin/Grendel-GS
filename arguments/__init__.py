@@ -154,6 +154,9 @@ class DistributionParams(ParamGroup):
         # in units of pairs, for per-pixel work); "uniform" splits rows evenly.
         self.balance = "pairs"
         self.balance_tile_cost = 100.0
+        # Rasterizer tile size of the fast backend (16 or 8; the split stays on
+        # 16-pixel rows).
+        self.raster_tile = 16
         self.adjust_strategy_warmp_iterations = -1
         self.save_strategy_history = False
 

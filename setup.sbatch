@@ -41,5 +41,6 @@ srun -ul bash <<EOF
     pip install --no-build-isolation submodules/simple-knn
     # --no-deps so pip doesn't try to replace the uenv's torch
     pip install --no-build-isolation --no-deps submodules/gsplat
-    python -c "import torch, diff_gaussian_rasterization, simple_knn, gsplat; print('build ok', torch.__version__)"
+    pip install --no-build-isolation --no-deps submodules/grendel-fast  # --backend fast
+    python -c "import torch, diff_gaussian_rasterization, simple_knn, gsplat, grendel_fast; print('build ok', torch.__version__)"
 EOF

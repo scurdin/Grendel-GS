@@ -19,6 +19,7 @@
 #              nsys on rank 0 for 15 steps from step 250.
 #   A_uniform  the same with --balance uniform (equal rows per GPU): what the
 #              pair-count balancing buys at 4 GPUs.
+#   *_rt8      the same with 8x8 raster tiles (--raster_tile 8)
 #   B          1 GPU, bsz 1, 500 steps, nsys for 30 steps from step 400, test
 #              PSNR at the end. Default 303 ms/image (job 4989733), LiteGS
 #              48.3 ms on its own 32M model (job 4990050).
@@ -55,14 +56,17 @@ srun -u bash <<'EOF'
     echo "unit_exit $?"
 
     BSZ=16
-    for RUN in A_pairs A_uniform; do
-        [[ " $PHASES " == *" $RUN "* ]] || continue
+    # A_<balance>[_rt8]: --balance <balance>, optionally 8x8 raster tiles
+    for RUN in $PHASES; do
+        [[ $RUN == A_* ]] || continue
         echo "=== $RUN $(date)"
-        [ $RUN = A_pairs ] && NSYS="--nsys_profile --nsys_profile_from_iter $((START + 250 * BSZ)) --nsys_profile_steps 15" || NSYS=""
+        BAL=${RUN#A_}; BAL=${BAL%_rt8}
+        [[ $RUN == *_rt8 ]] && RT="--raster_tile 8" || RT=""
+        [ $BAL = pairs ] && NSYS="--nsys_profile --nsys_profile_from_iter $((START + 250 * BSZ)) --nsys_profile_steps 15" || NSYS=""
         NSYS_RANKS="0" NSYS_OUT=$OUT/$RUN \
         python -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=4 --no-python \
             profiling/nsys_rank.sh python train.py $COMMON \
-            --model_path $OUT/$RUN --balance ${RUN#A_} \
+            --model_path $OUT/$RUN --balance $BAL $RT \
             --bsz $BSZ --iterations $((START + 300 * BSZ - 1)) \
             --test_iterations 999999999 --log_interval 160 --enable_timer \
             --log_render_work $NSYS < /dev/null
@@ -70,20 +74,22 @@ srun -u bash <<'EOF'
         rm -rf $OUT/$RUN/point_cloud
     done
 
-    if [[ " $PHASES " == *" B "* ]]; then
-        echo "=== B $(date)"
+    for RUN in $PHASES; do
+        [[ $RUN == B* ]] || continue
+        echo "=== $RUN $(date)"
+        [[ $RUN == *_rt8 ]] && RT="--raster_tile 8" || RT=""
         CUDA_VISIBLE_DEVICES=0 nsys profile --trace=cuda,nvtx \
             --capture-range=cudaProfilerApi --capture-range-end=stop \
-            --sample=none --cpuctxsw=none --force-overwrite=true -o $OUT/B \
-            python train.py $COMMON --model_path $OUT/B \
+            --sample=none --cpuctxsw=none --force-overwrite=true -o $OUT/$RUN \
+            python train.py $COMMON --model_path $OUT/$RUN $RT \
             --bsz 1 --iterations $((START + 500 - 1)) \
             --test_iterations $((START + 499)) --log_interval 1000 \
             --log_render_work \
             --nsys_profile --nsys_profile_from_iter $((START + 400)) --nsys_profile_steps 30 \
             < /dev/null
-        echo "B_exit $?"
-        rm -rf $OUT/B/point_cloud
-    fi
+        echo "${RUN}_exit $?"
+        rm -rf $OUT/$RUN/point_cloud
+    done
     kill $SMI
 EOF
 
@@ -91,15 +97,16 @@ for REP in $OUT/*.nsys-rep; do
     nsys stats --force-export=true --format csv --report cuda_gpu_kern_sum \
         -o ${REP%.nsys-rep} $REP > /dev/null || true
 done
-grep -h "Evaluating" $OUT/B/python_ws=1_rk=0.log || true
+grep "Evaluating test" $OUT/B*/python_ws=1_rk=0.log || true
 
 # Step times: skip 150 warm-up steps, timer-sampled steps (they sync every
 # stage), the nsys window and the last step (saving)
 python3 - <<'PY'
 import os, statistics as st
 out, start = os.environ["OUT"], int(os.environ["START"])
-for run, bsz, ws, interval, nsys in [("A_pairs", 16, 4, 160, (250, 266)), ("A_uniform", 16, 4, 160, None),
-                                     ("B", 1, 1, 1000, (400, 431))]:
+for run in os.environ["PHASES"].split():
+    bsz, ws, interval = (16, 4, 160) if run.startswith("A_") else (1, 1, 1000)
+    nsys = (250, 266) if run.startswith("A_pairs") else (400, 431) if run.startswith("B") else None
     path = f"{out}/{run}/step_times_ws={ws}_rk=0.log"
     if not os.path.exists(path):
         continue
@@ -110,7 +117,7 @@ for run, bsz, ws, interval, nsys in [("A_pairs", 16, 4, 160, (250, 266)), ("A_un
     print(f"{run}: {len(d)} steps, mean {1000 * st.mean(d):.1f} ms/step, median {1000 * st.median(d):.1f},"
           f" {bsz / st.mean(d):.1f} images/s")
 PY
-python3 $HOME/Grendel-GS/profiling/analyze_timers.py $OUT/A_pairs $OUT/A_uniform || true
+python3 $HOME/Grendel-GS/profiling/analyze_timers.py $(ls -d $OUT/A_* 2>/dev/null) || true
 echo "GPU memory peak (MiB):"
 awk -F, '{m[$2]=($3>m[$2]?$3:m[$2])} END {for (g in m) print " GPU" g, m[g]}' $OUT/gpu_mem.csv
 ls -la $OUT

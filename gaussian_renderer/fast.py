@@ -87,23 +87,26 @@ def preprocess(cameras, pc, mode="train"):
         means, None, pc.get_rotation, pc.get_scaling, viewmats, Ks, W, H,
         packed=True,
     )
-    opac = pc.get_opacity.squeeze(1)[gids]
+    # Gathers use index_select: its backward is an index_add, while x[idx]'s
+    # (index_put with accumulate) sorts the indices first.
+    opac_all = pc.get_opacity.squeeze(1)
     with torch.no_grad():
         n_tiles, rows, hist = grendel_fast.tile_rows_and_hist(
-            means2d.detach(), conics.detach(), opac.detach(), cids, B, TILE,
-            utils.TILE_X, utils.TILE_Y,
+            means2d.detach(), conics.detach(), opac_all.detach()[gids], cids, B,
+            TILE, utils.TILE_X, utils.TILE_Y,
         )
         keep = (n_tiles > 0).nonzero().squeeze(1)
+    kept_gids = gids[keep]
     pkg = {
         "B": B,
         "visible_gids": gids,  # all pairs in the frustum, for densification
         "cids": cids[keep],
-        "gids": gids[keep],
+        "gids": kept_gids,
         "rows": rows[keep],
-        "means2d": means2d[keep],
-        "conics": conics[keep],
+        "means2d": means2d.index_select(0, keep),
+        "conics": conics.index_select(0, keep),
         "depths": depths[keep].detach(),
-        "opacities": opac[keep],
+        "opacities": opac_all.index_select(0, kept_gids),
         "row_hist": hist,
     }
     if mode == "train":
@@ -192,7 +195,7 @@ def all2all_and_render(pkg, gpuid2tasks, background):
         dist.all_to_all_single(recv_counts, send_counts, group=utils.DEFAULT_GROUP)
         send_counts, recv_counts = send_counts.tolist(), recv_counts.tolist()
         pkg["send_counts"] = send_counts
-        payload = all_to_all(payload[send_idx], send_counts, recv_counts, True)
+        payload = all_to_all(payload.index_select(0, send_idx), send_counts, recv_counts, True)
         aux = all_to_all(aux[send_idx], send_counts, recv_counts, False)
         if timers is not None:
             timers.stop("forward_all_to_all_communication")
@@ -217,17 +220,23 @@ def all2all_and_render(pkg, gpuid2tasks, background):
     shift[:, 1] = band_y0[lcids]
     means2d = means2d - shift
     opac = opac.squeeze(1)
+    # The split works on TILE-row granularity; the rasterizer may use smaller
+    # tiles (--raster_tile), which test fewer pixels per Gaussian-tile pair.
+    rt = utils.get_args().raster_tile
+    f = TILE // rt
+    rtiles_w, rtiles_h = (W + rt - 1) // rt, tiles_h * f
+    rrows = band_rows * f
     _, isect_ids, flatten_ids = grendel_fast.isect_tiles_accu(
         means2d.detach(), conics.detach(), opac.detach(), aux[:, 0].contiguous(),
-        lcids, C, TILE, utils.TILE_X, tiles_h, row_limits=band_rows,
+        lcids, C, rt, rtiles_w, rtiles_h, row_limits=rrows,
     )
-    offsets = isect_offset_encode(isect_ids, C, utils.TILE_X, tiles_h)
+    offsets = isect_offset_encode(isect_ids, C, rtiles_w, rtiles_h)
     masks = (
-        torch.arange(tiles_h, device="cuda")[None, :, None] < band_rows[:, None, None]
-    ).expand(C, tiles_h, utils.TILE_X)
+        torch.arange(rtiles_h, device="cuda")[None, :, None] < rrows[:, None, None]
+    ).expand(C, rtiles_h, rtiles_w)
     bg = None if background is None else background[None].repeat(C, 1)
     render, _ = rasterize_to_pixels(
-        means2d, conics, colors, opac, W, tiles_h * TILE, TILE, offsets,
+        means2d, conics, colors, opac, W, tiles_h * TILE, rt, offsets,
         flatten_ids, backgrounds=bg, masks=masks, packed=True,
     )
     pkg["n_isects"] = flatten_ids.numel()
