@@ -394,9 +394,14 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
         if render_work_file is not None and args.backend == "fast":
             # per rank: pairs sent per destination, intersections rendered,
             # and the global split
+            mem = torch.cuda.memory_stats()
             render_work_file.write(
                 f"{iteration} send {fast_pkg.get('send_counts', [])}"
-                f" isects {fast_pkg['n_isects']} div {fast_pkg['division_pos']}\n"
+                f" isects {fast_pkg['n_isects']} div {fast_pkg['division_pos']}"
+                f" alloc_retries {mem.get('num_alloc_retries', -1)}"
+                f" device_alloc {mem.get('num_device_alloc', -1)}"
+                f" device_free {mem.get('num_device_free', -1)}"
+                f" reserved_gb {mem.get('reserved_bytes.all.current', 0) / 2**30:.2f}\n"
             )
         elif render_work_file is not None:
             for camera, stats in zip(batched_cameras, batch_statistic_collector):

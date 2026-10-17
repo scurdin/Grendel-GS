@@ -62,10 +62,14 @@ srun -u bash <<'EOF'
             [ $SLURM_NODEID = 0 ] && CUDA_VISIBLE_DEVICES=0 python train.py $COMMON \
                 --model_path $OUT/$RUN < /dev/null
         else
+            # NSYS=1: nsys on the first rank of each node for 40 steps from step 100
+            [ "${NSYS:-0}" = 1 ] && NSYS_ARGS="--nsys_profile --nsys_profile_from_iter $((START + 100 * 16)) --nsys_profile_steps 40" || NSYS_ARGS=""
+            NSYS_RANKS="$(seq 0 4 $((4 * SLURM_NNODES - 1)) | tr '\n' ' ')" NSYS_OUT=$OUT/$RUN \
             python -m torch.distributed.run \
                 --nnodes=$SLURM_NNODES --nproc-per-node=4 --node-rank=$SLURM_NODEID \
                 --master-addr=$MASTER_ADDR --master-port=$MASTER_PORT \
-                train.py $COMMON --model_path $OUT/$RUN --balance ${RUN%%_*} \
+                $([ "${NSYS:-0}" = 1 ] && echo "--no-python profiling/nsys_rank.sh python") \
+                train.py $COMMON $NSYS_ARGS --model_path $OUT/$RUN --balance ${RUN%%_*} \
                 $([[ $RUN == *_snap* ]] && echo "--balance_snap 0.${RUN##*_snap}") < /dev/null
         fi
         echo "${RUN}_exit $?"
