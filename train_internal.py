@@ -50,6 +50,10 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
 
         if args.start_checkpoint != "":
             model_params, start_from_this_iteration = utils.load_checkpoint(args)
+            if args.fresh_optimizer:
+                # Adam's moments from another batch size are on another scale
+                # (betas and gradients are bsz-dependent): restart them
+                model_params = model_params[:10] + (None,) + model_params[11:]
             gaussians.restore(model_params, opt_args)
             utils.print_rank_0(
                 "Restored from checkpoint: {}".format(args.start_checkpoint)

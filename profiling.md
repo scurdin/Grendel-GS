@@ -586,12 +586,25 @@ Per step and GPU:
 - The pair split balances the render (backward 38.1 → 33.8 ms at 16 GPUs),
   but loses it elsewhere: at 8 and 16 GPUs with bsz 16, the uniform split
   hands each GPU whole images, while the pair split cuts images.
-- Cutting an image tripled the ground-truth upload (2.9 → 8.1 ms): a band of
-  rows of a (3, H, W) CPU tensor is non-contiguous, so `.cuda()` first copied
-  it on the CPU. 10% of pair-split steps took 117-252 ms at 16 GPUs (uniform:
-  at most 91). Fixed by copying each channel's rows (`loss_distribution.py`);
-  `--balance_snap` moves split points to image borders when cheap. Rerun:
-  job 5078169.
+- Slow pair-split steps were host stalls, not compute (nsys, job 5078267,
+  8 GPUs): the GPU ran its usual 100-118 ms of kernels, then idled while one
+  `cudaMemcpyAsync` of a whole 47 MB ground-truth image took 140-170 ms
+  (0.3 GB/s instead of ~390 GB/s). It hit only runs that also copied row
+  ranges of the same pageable CPU images (cut images); the uniform split
+  copies whole images only and never stalled. The allocator was not involved
+  (no retries or frees). Fix: always copy whole images (0.1 ms each) and cut
+  the band on the GPU (`loss_distribution.py`). The default backend's loader
+  cuts images too and may have paid the same penalty (not measured).
+- After the fix, 16 GPUs, first 600 views (job 5078297 against 5078169):
+
+  | | mean / median ms | render imbalance | backward | all-to-all | load cameras |
+  |---|---|---|---|---|---|
+  | uniform | 74.1 / 74.2 | 1.30 | 39.0 | 12.3 | 3.1 |
+  | pairs | **70.4 / 70.4** | **1.11** | **34.6** | 11.4 | 3.6 |
+
+  5% faster with uniform as the strongest case for it (one whole image per
+  GPU). Snapping to image borders (`--balance_snap 0.1`) changed nothing
+  measurable before the fix and is off by default.
 - Jobs 5078020-22 started from the PLY instead of the checkpoint: empty Adam
   state moved the model by about one LR per step and cut pairs 3x within
   200 steps. Discarded; splitting and merging checkpoints now keeps Adam's

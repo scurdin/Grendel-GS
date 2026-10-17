@@ -70,6 +70,7 @@ class AuxiliaryParams(ParamGroup):
         self.quiet = False
         self.checkpoint_iterations = []
         self.start_checkpoint = ""
+        self.fresh_optimizer = False  # don't restore Adam's state from start_checkpoint
         self.auto_start_checkpoint = False
         self.log_folder = "/tmp/gaussian_splatting"
         self.log_interval = 250

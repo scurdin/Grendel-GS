@@ -21,6 +21,8 @@
 #              pair-count balancing buys at 4 GPUs.
 #   *_rt8      the same with 8x8 raster tiles (--raster_tile 8)
 #   B_sparse   B with --sparse_adam (Adam on Gaussians with a tile only)
+# B runs restart Adam (--fresh_optimizer): the checkpoint's moments come from
+# bsz 16 and destabilise bsz 1 (job 5078337: 26.4 -> 24.0 dB in 500 steps).
 #   B          1 GPU, bsz 1, 500 steps, nsys for 30 steps from step 400, test
 #              PSNR at the end. Default 303 ms/image (job 4989733), LiteGS
 #              48.3 ms on its own 32M model (job 4990050).
@@ -84,7 +86,7 @@ srun -u bash <<'EOF'
         CUDA_VISIBLE_DEVICES=0 nsys profile --trace=cuda,nvtx \
             --capture-range=cudaProfilerApi --capture-range-end=stop \
             --sample=none --cpuctxsw=none --force-overwrite=true -o $OUT/$RUN \
-            python train.py $COMMON --model_path $OUT/$RUN $RT \
+            python train.py $COMMON --model_path $OUT/$RUN $RT --fresh_optimizer \
             --bsz 1 --iterations $((START + 500 - 1)) \
             --test_iterations $((START + 499)) --log_interval 1000 \
             --log_render_work \
