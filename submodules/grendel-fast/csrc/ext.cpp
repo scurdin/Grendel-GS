@@ -23,9 +23,15 @@ sh_packed_bwd(int64_t deg, const torch::Tensor &gids, const torch::Tensor &cids,
               const torch::Tensor &dc, const torch::Tensor &rest,
               const torch::Tensor &v_colors);
 
+void sparse_adam_step(torch::Tensor &param, const torch::Tensor &grad,
+                      torch::Tensor &exp_avg, torch::Tensor &exp_avg_sq,
+                      const torch::Tensor &rows, double lr, double beta1,
+                      double beta2, double eps, int64_t step);
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("tile_rows_and_hist", &tile_rows_and_hist);
     m.def("isect_tiles_accu", &isect_tiles_accu);
     m.def("sh_packed_fwd", &sh_packed_fwd);
     m.def("sh_packed_bwd", &sh_packed_bwd);
+    m.def("sparse_adam_step", &sparse_adam_step);
 }

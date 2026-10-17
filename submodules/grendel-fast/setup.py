@@ -11,7 +11,7 @@ setup(
     ext_modules=[
         CUDAExtension(
             "grendel_fast._C",
-            ["csrc/ext.cpp", "csrc/tiles.cu", "csrc/sh.cu"],
+            ["csrc/ext.cpp", "csrc/tiles.cu", "csrc/sh.cu", "csrc/adam.cu"],
             extra_compile_args={"cxx": ["-O3"], "nvcc": nvcc},
         ),
         CUDAExtension(

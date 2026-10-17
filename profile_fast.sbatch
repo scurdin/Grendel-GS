@@ -20,6 +20,7 @@
 #   A_uniform  the same with --balance uniform (equal rows per GPU): what the
 #              pair-count balancing buys at 4 GPUs.
 #   *_rt8      the same with 8x8 raster tiles (--raster_tile 8)
+#   B_sparse   B with --sparse_adam (Adam on Gaussians with a tile only)
 #   B          1 GPU, bsz 1, 500 steps, nsys for 30 steps from step 400, test
 #              PSNR at the end. Default 303 ms/image (job 4989733), LiteGS
 #              48.3 ms on its own 32M model (job 4990050).
@@ -77,7 +78,9 @@ srun -u bash <<'EOF'
     for RUN in $PHASES; do
         [[ $RUN == B* ]] || continue
         echo "=== $RUN $(date)"
-        [[ $RUN == *_rt8 ]] && RT="--raster_tile 8" || RT=""
+        RT=""
+        [[ $RUN == *_rt8* ]] && RT="--raster_tile 8"
+        [[ $RUN == *_sparse* ]] && RT="$RT --sparse_adam"
         CUDA_VISIBLE_DEVICES=0 nsys profile --trace=cuda,nvtx \
             --capture-range=cudaProfilerApi --capture-range-end=stop \
             --sample=none --cpuctxsw=none --force-overwrite=true -o $OUT/$RUN \
@@ -117,7 +120,7 @@ for run in os.environ["PHASES"].split():
     print(f"{run}: {len(d)} steps, mean {1000 * st.mean(d):.1f} ms/step, median {1000 * st.median(d):.1f},"
           f" {bsz / st.mean(d):.1f} images/s")
 PY
-python3 $HOME/Grendel-GS/profiling/analyze_timers.py $(ls -d $OUT/A_* 2>/dev/null) || true
+python3 $HOME/Grendel-GS/profiling/analyze_timers.py $(ls -d $OUT/A_*/ 2>/dev/null) || true
 echo "GPU memory peak (MiB):"
 awk -F, '{m[$2]=($3>m[$2]?$3:m[$2])} END {for (g in m) print " GPU" g, m[g]}' $OUT/gpu_mem.csv
 ls -la $OUT

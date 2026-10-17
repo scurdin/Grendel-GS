@@ -1116,6 +1116,30 @@ class GaussianModel:
         )
         torch.cuda.empty_cache()
 
+    @torch.no_grad()
+    def sparse_adam_step(self, rows):
+        """Adam on the given Gaussians only (--sparse_adam), as LiteGS and
+        taming-3dgs do: the others keep their parameters and moments. Same
+        state layout as torch.optim.Adam, so checkpoints and densification
+        work unchanged."""
+        import grendel_fast
+
+        for group in self.optimizer.param_groups:
+            p = group["params"][0]
+            if p.grad is None:
+                continue
+            state = self.optimizer.state[p]
+            if len(state) == 0:
+                state["step"] = torch.tensor(0.0)
+                state["exp_avg"] = torch.zeros_like(p)
+                state["exp_avg_sq"] = torch.zeros_like(p)
+            state["step"] += 1
+            beta1, beta2 = group["betas"]
+            grendel_fast.sparse_adam_step(
+                p.data, p.grad.contiguous(), state["exp_avg"], state["exp_avg_sq"],
+                rows, group["lr"], beta1, beta2, group["eps"], int(state["step"].item()),
+            )
+
     def add_densification_stats(
         self, viewspace_point_tensor, update_filter
     ):  # the :2] is a weird implementation. It is because viewspace_point_tensor is (N, 3) tensor.

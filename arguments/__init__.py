@@ -134,6 +134,8 @@ class OptimizationParams(ParamGroup):
         # taming-3dgs's count schedule up to this budget at densify_until_iter.
         self.budget = 0.0
         self.budget_schedule = "taming"  # "taming" (concave) or "linear"
+        # fast backend: Adam only on Gaussians with a tile this step
+        self.sparse_adam = False
         self.lr_scale_mode = "sqrt"  # can be "linear", "sqrt", or "accumu"
         # How Adam betas are adjusted for bsz in "sqrt" mode: "pow" (beta**bsz, main)
         # or "linear" (max(0.5, 1 - (1 - beta) * bsz), the rule on the neurips

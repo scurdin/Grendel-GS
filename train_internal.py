@@ -371,7 +371,11 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
                         if param.grad is not None:
                             param.grad /= args.bsz
 
-                if not args.stop_update_param:
+                if args.stop_update_param:
+                    pass
+                elif args.sparse_adam and args.backend == "fast":
+                    gaussians.sparse_adam_step(torch.unique(fast_pkg["gids"]))
+                else:
                     gaussians.optimizer.step()
                 gaussians.optimizer.zero_grad(set_to_none=True)
                 timers.stop("optimizer_step")

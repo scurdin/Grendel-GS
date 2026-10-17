@@ -188,5 +188,21 @@ g2 = torch.autograd.grad((m2 * v).sum(), a)[0]
 check("ssim map", m1, m2, 1e-4)
 check("ssim grad", g1, g2, 1e-3)
 
+# --- 5. sparse Adam: all rows = torch Adam; other rows untouched ---
+p1 = torch.randn(1000, 3, 16, device=dev, requires_grad=True)
+p2 = p1.detach().clone().requires_grad_(True)
+opt = torch.optim.Adam([p1], lr=0.01, betas=(0.8, 0.95), eps=1e-15)
+m, v_ = torch.zeros_like(p2), torch.zeros_like(p2)
+rows_all = torch.arange(1000, device=dev)
+for step in range(1, 4):
+    g = torch.randn_like(p1)
+    p1.grad = g.clone()
+    opt.step()
+    grendel_fast.sparse_adam_step(p2.data, g, m, v_, rows_all, 0.01, 0.8, 0.95, 1e-15, step)
+check("sparse Adam, all rows vs torch Adam", p2.detach(), p1.detach(), 1e-5)
+before = p2.detach().clone()
+grendel_fast.sparse_adam_step(p2.data, torch.randn_like(p2), m, v_, rows_all[:10], 0.01, 0.8, 0.95, 1e-15, 4)
+check("sparse Adam, unselected rows unchanged", p2.detach()[10:], before[10:], 0)
+
 print("ALL OK" if not failures else f"FAILED: {failures}")
 sys.exit(1 if failures else 0)

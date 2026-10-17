@@ -526,3 +526,73 @@ things to open:
 - `B_ws1.nsys-rep` next to LiteGS `A.nsys-rep`: one image each, on one GPU;
 - `A_ws4_rk0.nsys-rep`: the multi-GPU step, with the all-to-all and the
   gradient adds between renders.
+
+## Fast backend (`--backend fast`, branch `fast`)
+
+A rewrite of the multi-GPU render path on gsplat's rasterizer
+(`gaussian_renderer/fast.py`, kernels in `submodules/grendel-fast`).
+Per step and GPU:
+- packed projection (visible camera-Gaussian pairs only), SH evaluated per
+  pair from `features_dc`/`features_rest` in place (no concat);
+- exact opacity-aware tile lists (ellipse at alpha = 1/255, AccuTile-style
+  per-row x-ranges); the image equals rendering all tiles bit for bit
+  (`profiling/test_fast_kernels.py`). 3-sigma radii cut high-opacity
+  Gaussians short of that ellipse (3.33 sigma at opacity 1), so gsplat's own
+  3-sigma image differs by up to 3e-3;
+- image split from this step's per-row tile counts (`--balance pairs`) or
+  equal rows (`--balance uniform`);
+- one gather + one `all_to_all_single` for the pairs, band rendering, fused
+  SSIM on the bands, fused Adam.
+
+### Rubble, 31.9M, steady state (EXP 7 1-node checkpoint at 150k images)
+
+| | ms per step | images/s | Peak memory per GPU | Job |
+|---|---|---|---|---|
+| 1 GPU, bsz 1 | 76.4 | 13.1 | 37 GB | 5077972 |
+| 1 GPU, bsz 16 | 702 | 22.8 | 63 GB | 5078101 |
+| 4 GPUs, bsz 16 | 191.6-193.6 | 83 | ~20 GB | 5077972, 5078101 |
+| 8 GPUs, bsz 16, uniform | 124.8 | 128 | — | 5078102 |
+| 16 GPUs, bsz 16, uniform | 76.0 | 211 | 13-14 GB | 5078103 |
+| *default, 1 GPU, bsz 1* | *303* | *3.3* | *50 GB* | *4989733* |
+| *default, 4 GPUs, bsz 16* | *1032* | *15.5* | *57-60 GB* | *4989733* |
+| *default, 16 GPUs, bsz 16* | *332 (timer-sampled)* | *48* | *18 GB* | *4950519* |
+| *LiteGS, 1 GPU, bsz 1* | *48.3* | *20.7* | *67 GB* | *4990050* |
+
+- Speedup at bsz 16 over 1 GPU: 3.6x on 4 GPUs, 5.6x on 8, 9.2x on 16.
+- 1 GPU, bsz 1: 1.6x LiteGS. Fused Adam over all 32M Gaussians is 22 of
+  72 ms of kernel time; LiteGS updates only visible chunks (3.5 ms).
+- 4 GPUs: 48 GPU-ms per image, as LiteGS on one GPU. ~20M Gaussian-tile pairs
+  per image against 113M with 3-sigma bounds.
+- Kernel time per step on rank 0 at 4 GPUs (179 ms): raster backward 71,
+  raster forward 22, NCCL 12, SH backward 7, projection 5.5, sort 5, SSIM 8.
+  Per image the raster kernels are ~2.5x LiteGS's on the same model (18 + 5.5
+  against 7 + 1.8 ms): 16x16 tiles and pixels outside the ellipse within a
+  covered tile.
+- 8x8 raster tiles (`--raster_tile 8`): raster 11 ms faster, sort and emit of
+  2x the pairs 15 ms slower; net +4% per step. Kept 16x16.
+- `x[idx]` gathers cost 15 ms per step in their backward (sort-based
+  `index_put`); `index_select` (backward `index_add`) removes it: 212 → 192 ms.
+- Test PSNR of the frozen model rendered by the fast path: 26.42 (default
+  renderer 26.63, gsplat path 26.31). Trained with the default renderer.
+
+### Image split: pairs against uniform
+
+| GPUs | pairs, mean / median ms | uniform | render imbalance pairs / uniform |
+|---|---|---|---|
+| 4 | 193.6 / 193.8 | 198.1 / 197.8 | 1.04 / 1.12 |
+| 8 | 136.6 / 123.9 | 124.8 / 125.4 | — |
+| 16 | 87.9 / 77.0 | 76.0 / 76.3 | 1.11 / 1.32 |
+
+- The pair split balances the render (backward 38.1 → 33.8 ms at 16 GPUs),
+  but loses it elsewhere: at 8 and 16 GPUs with bsz 16, the uniform split
+  hands each GPU whole images, while the pair split cuts images.
+- Cutting an image tripled the ground-truth upload (2.9 → 8.1 ms): a band of
+  rows of a (3, H, W) CPU tensor is non-contiguous, so `.cuda()` first copied
+  it on the CPU. 10% of pair-split steps took 117-252 ms at 16 GPUs (uniform:
+  at most 91). Fixed by copying each channel's rows (`loss_distribution.py`);
+  `--balance_snap` moves split points to image borders when cheap. Rerun:
+  job 5078169.
+- Jobs 5078020-22 started from the PLY instead of the checkpoint: empty Adam
+  state moved the model by about one LR per step and cut pairs 3x within
+  200 steps. Discarded; splitting and merging checkpoints now keeps Adam's
+  moments (`utils/general_utils.py`).

@@ -75,3 +75,9 @@ class _SSIMMap(torch.autograd.Function):
 def ssim_map(img1: Tensor, img2: Tensor) -> Tensor:
     """Per-pixel SSIM, 11x11 Gaussian window, zero padding; [B, 3, H, W]."""
     return _SSIMMap.apply(img1.contiguous(), img2.detach().contiguous())
+
+
+def sparse_adam_step(param, grad, exp_avg, exp_avg_sq, rows, lr, beta1, beta2, eps, step):
+    """In-place Adam update of the given rows (dim 0) only."""
+    _C.sparse_adam_step(param, grad, exp_avg, exp_avg_sq, rows.contiguous(),
+                        lr, beta1, beta2, eps, step)
