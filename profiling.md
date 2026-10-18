@@ -610,9 +610,10 @@ under nsys (cache flushes between passes).
   against 525-557 M): each now carries one value from lane 0, not 32.
 - 48 registers cap theoretical occupancy at 62.5%, as LiteGS's 46.
 - Backward / forward is 3.3x under ncu and nsys (18 / 5.4 ms), against 1.8x
-  for gsplat with 3-sigma bounds. Tight bounds cut the forward more than the
-  backward (the forward's extra 3-sigma pixels were cheap `alpha < 1/255`
-  skips). LiteGS: ~4x.
+  for gsplat with 3-sigma bounds (forward 19.1 → 5.4 ms, backward 34.1 → 18).
+  The removed pairs cover no pixel above alpha 1/255. The forward still
+  evaluated alpha for them per pixel; the backward already skipped them per
+  warp (`warp.any(valid)`), so tight bounds cut the forward more. LiteGS: ~4x.
 - **The only atomic-bound kernel left is the SH backward** (IPC 0.13-0.18,
   `lg_throttle`, 23-31 sectors per atomic). One thread per pair adds 48
   coefficients at a stride of 48 floats across lanes, so every lane hits its
