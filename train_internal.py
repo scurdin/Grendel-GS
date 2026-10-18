@@ -29,6 +29,7 @@ from utils.image_utils import psnr
 import torch.distributed as dist
 from densification import densification, gsplat_densification, fast_densification
 from gaussian_renderer import fast
+from utils import epoch_schedule
 
 
 def training(dataset_args, opt_args, pipe_args, args, log_file):
@@ -46,6 +47,12 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
 
     with torch.no_grad():
         scene = Scene(args, gaussians)
+        # needs the number of training views, and must precede the LR scheduler
+        for line in epoch_schedule.resolve(args, len(scene.getTrainCameras()), opt_args):
+            log_file.write(line + "\n")
+        if utils.GLOBAL_RANK == 0:
+            with open(args.log_folder + "/args.json", "w") as f:
+                json.dump(vars(args), f)
         gaussians.training_setup(opt_args)
 
         if args.start_checkpoint != "":

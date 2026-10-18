@@ -28,6 +28,7 @@ from arguments import (
     init_args,
 )
 import train_internal
+from utils import epoch_schedule
 
 if __name__ == "__main__":
     # Set up command line argument parser
@@ -39,6 +40,7 @@ if __name__ == "__main__":
     dist_p = DistributionParams(parser)
     bench_p = BenchmarkParams(parser)
     debug_p = DebugParams(parser)
+    epoch_schedule.add_args(parser)
     args = parser.parse_args(sys.argv[1:])
 
     # Set up distributed training

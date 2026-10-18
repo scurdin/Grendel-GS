@@ -17,6 +17,11 @@
 #                 insights.md) and gsplat (25.38, 2.48M, 2.6 min; job 5059199)
 #   truck_budget4 the same with --budget 2500000 (about the default's count)
 #   truck_fast1   1 GPU, bsz 4: the single-GPU path (no all-to-all)
+#   truck_epochs4 truck_budget4 with the schedule in epochs (219 train views:
+#                 30k = 137 ep, densify 500-15k = 2.28-68.5 ep, interval 100
+#                 = 0.457 ep, reset 3000 = 13.7 ep): same counts within 1%
+#                 (job 5087712: 25.14 test PSNR, 2,500,000, 89.7 s; the
+#                 68.5-ep eval falls 2 images after an opacity reset: 6.4)
 # Run a subset with `sbatch --export=ALL,PHASES="unit" test_fast.sbatch`.
 # Expected: ~1 min unit, ~3-4 min per truck run.
 
@@ -25,7 +30,7 @@ export VENV=/capstor/scratch/cscs/scurdin/venvs/grendel
 export TRUCK=/capstor/scratch/cscs/scurdin/data/tandt/truck
 export OUT=/capstor/scratch/cscs/scurdin/output/test_fast_$SLURM_JOB_ID
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-export PHASES=${PHASES:-unit truck_fast4 truck_budget4 truck_fast1}
+export PHASES=${PHASES:-unit truck_fast4 truck_budget4 truck_fast1 truck_epochs4}
 mkdir -p $OUT
 
 srun -u bash <<'EOF'
@@ -36,17 +41,24 @@ srun -u bash <<'EOF'
         echo "=== unit $(date)"
         CUDA_VISIBLE_DEVICES=0 python profiling/test_fast_kernels.py < /dev/null
         echo "unit_exit $?"
+        python profiling/test_epoch_schedule.py < /dev/null
+        echo "unit_epochs_exit $?"
     fi
     TRUCK_ARGS="-s $TRUCK --backend fast --iterations 30000 --eval
         --log_interval 250 --test_iterations 7000 15000 30000
         --save_iterations 30000 --enable_timer --end2end_time --check_gpu_memory"
-    for RUN in truck_fast4 truck_budget4 truck_fast1; do
+    for RUN in truck_fast4 truck_budget4 truck_fast1 truck_epochs4; do
         [[ " $PHASES " == *" $RUN "* ]] || continue
         echo "=== $RUN $(date)"
         case $RUN in
             truck_fast4) NP=4; EXTRA="" ;;
             truck_budget4) NP=4; EXTRA="--budget 2500000" ;;
             truck_fast1) NP=1; EXTRA="" ;;
+            truck_epochs4) NP=4; EXTRA="--budget 2500000 --epochs 137
+                --densify_from_epoch 2.28 --densify_until_epoch 68.5
+                --densification_interval_epochs 0.457
+                --opacity_reset_interval_epochs 13.7 --position_lr_epochs 137
+                --test_epochs 32 68.5 137 --save_epochs 137" ;;
         esac
         python -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=$NP \
             train.py $TRUCK_ARGS --bsz 4 --model_path $OUT/$RUN $EXTRA < /dev/null
@@ -54,11 +66,12 @@ srun -u bash <<'EOF'
     done
 EOF
 
-for RUN in truck_fast4 truck_budget4 truck_fast1; do
-    LOG=$(ls $OUT/$RUN/python_ws=*_rk=0.log 2>/dev/null | head -1)
+for RUN in truck_fast4 truck_budget4 truck_fast1 truck_epochs4; do
+    LOG=$(ls $OUT/$RUN/python_ws=*_rk=0.log 2>/dev/null | head -1 || true)
     [ -n "$LOG" ] || continue
     echo "--- $RUN"
     grep -h "Evaluating\|end2end total_time\|Max Memory" $LOG | tail -n 8
+    grep -h -A 10 "^schedule:" $LOG || true
     DIR=$(ls -d $OUT/$RUN/point_cloud/iteration_* | sort -V | tail -1)
     TOTAL=0
     for PLY in $DIR/point_cloud*.ply; do
