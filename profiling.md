@@ -584,6 +584,43 @@ Per step and GPU:
 - Test PSNR of the frozen model rendered by the fast path: 26.42 (default
   renderer 26.63, gsplat path 26.31). Trained with the default renderer.
 
+### Fast backend under ncu (job 5090608, 1 GPU, bsz 1, 2 training steps)
+
+Setup: `profile_fast_ncu.sbatch`, `--set full`, steps 6-7 after loading the
+checkpoint (fresh Adam). Report: `~/profiling_reports/grendel-fast/1gpu_bsz1_ncu_5090608.ncu-rep`,
+table in `.../output/fast_ncu_5090608/summary.md`. Durations are longer than
+under nsys (cache flushes between passes).
+
+| Kernel | ms | Warp instr. (G) | IPC | SM % | Regs | L1 sectors / atomic | Top stall |
+|---|---|---|---|---|---|---|---|
+| raster backward | 23.7-26.5 | 15.9-17.0 | 3.3 | 85-88 | 48 | **1.0** | not_selected |
+| raster forward | 6.9-8.0 | 4.7-5.2 | 3.3-3.4 | 80-84 | 40 | — | not_selected |
+| SH backward | 1.7-2.5 | 0.04-0.09 | 0.13-0.18 | 11-12 | 40 | 23-31 | lg_throttle |
+| SH forward | 0.3-0.6 | 0.03-0.05 | 0.5 | 11-12 | 40 | — | long_scoreboard |
+| tile emit | 1.3-1.4 | 0.11-0.17 | 1.2-1.3 | 11-15 | 39 | — | long_scoreboard |
+| projection fwd (2 per step) | 0.8-1.0 each | 0.43-0.47 | 2.7-3.0 | 67-74 | 40 | — | long_scoreboard |
+| projection bwd | 0.6-1.0 | 0.09-0.17 | 0.9 | 59-64 | 80 | 26-27 | short_scoreboard |
+| fused SSIM fwd / bwd | 1.1 / 1.6 | 0.6 / 0.7 | 3.0 / 2.3 | 74 / 60 | 32 | — | not_selected / mio_throttle |
+| *default raster backward* | *160-169* | *28-34* | *0.9-1.0* | *36* | *62* | *~18* | *short_scoreboard* |
+| *LiteGS raster backward* | *16.6-27* | *11-19* | *3.4* | *85* | *46* | *1* | *not_selected* |
+
+- **The raster backward now behaves like LiteGS's.** IPC 3.3 against 0.9-1.0,
+  one L1 sector per atomic against ~18, no memory stall in the top two. The
+  atomic instruction count is about the same as the default's (533-561 M
+  against 525-557 M): each now carries one value from lane 0, not 32.
+- 48 registers cap theoretical occupancy at 62.5%, as LiteGS's 46.
+- Backward / forward is 3.3x under ncu and nsys (18 / 5.4 ms), against 1.8x
+  for gsplat with 3-sigma bounds. Tight bounds cut the forward more than the
+  backward (the forward's extra 3-sigma pixels were cheap `alpha < 1/255`
+  skips). LiteGS: ~4x.
+- **The only atomic-bound kernel left is the SH backward** (IPC 0.13-0.18,
+  `lg_throttle`, 23-31 sectors per atomic). One thread per pair adds 48
+  coefficients at a stride of 48 floats across lanes, so every lane hits its
+  own sector: uncoalesced, not contended. 1.8 ms per image under nsys (3%).
+  A thread per (pair, coefficient) would coalesce it.
+- The packed projection reads all 32M Gaussians twice per step (count pass
+  and fill pass, 1.27 GB each, ~78% of memory throughput): ~1 ms per pass.
+
 ### Image split: pairs against uniform
 
 | GPUs | pairs, mean / median ms | uniform | render imbalance pairs / uniform |
