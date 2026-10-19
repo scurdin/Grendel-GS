@@ -39,9 +39,12 @@ export OUT=/capstor/scratch/cscs/scurdin/output/limit_fast/n$((BUDGET / 1000000)
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 mkdir -p $OUT
 
-srun -u bash <<'EOF'
+srun -u bash <<'EOF' || echo "TRAINING FAILED"
     . $VENV/bin/activate
     cd $HOME/Grendel-GS
+    # job 5097598 got a node whose GPUs torch could not see: fail fast
+    nvidia-smi -L
+    python -c "import torch; assert torch.cuda.device_count() == 4, torch.cuda.device_count()" || exit 1
     # host memory (GB used), the PLY save at ~45M Gaussians per rank is the peak
     while sleep 30; do echo "$(date +%s) $(free -g | awk '/^Mem/{print $3}')"; done > $OUT/host_mem.log &
     python -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=4 \
@@ -54,7 +57,9 @@ srun -u bash <<'EOF'
         --test_epochs 10 20 $EPOCHS --save_epochs $EPOCHS \
         --log_interval 1000 --enable_timer --end2end_time --check_gpu_memory \
         --log_step_times --log_render_work < /dev/null
+    STATUS=$?
     kill %1
+    exit $STATUS
 EOF
 
 set +e
