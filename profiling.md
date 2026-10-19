@@ -704,3 +704,67 @@ memory on a GPU passes 90%. Table: `profiling/analyze_limit.py`.
   optimization. The model also has ~3x the intersections per Gaussian of the
   32M run, so the memory and step times above are upper bounds.
 - Open: a 156M sweep point grows at +5M per epoch, between the two rates.
+
+### Ablation: what each part buys (job 5098517, `ablate_fast.sbatch`)
+
+Rubble, 31.9M (EXP 7 1-node checkpoint), 4 GPUs, bsz 16, first 600 views,
+200 steps per run, mean ms per step without timer-sampled steps and the first
+40. Each part can be switched back to its baseline with a flag
+(`gaussian_renderer/fast.py`): `--fast_raster_bwd lane` (gsplat's backward
+with per-lane atomics instead of the warp sum, as 3DGS; gradients equal
+gsplat's to float rounding, `test_fast_kernels.py`), `--fast_bounds 3sigma`
+(gsplat's square tiles, keys identical to `isect_tiles`), `--fast_ssim torch`,
+`--fast_adam foreach`, `--balance uniform`.
+
+Cumulative, from the default backend:
+
+| Run | Adds | ms/step | Step | Total | backward | fwd render | loss | all-to-all | pairs sent / isects per step |
+|---|---|---|---|---|---|---|---|---|---|
+| default | | 1072 | | 1.00x | 748 | 151 | 71 | 29 | — |
+| F0 | packed pairs, one gather + all-to-all (rest at baseline) | 862 | 1.24x | 1.24x | 625 | 121 | 72 | 11.4 | 54.9M / 1867M |
+| F1 | warp-reduced backward (gsplat) | 486 | 1.77x | 2.21x | 251 | 121 | 72 | 11.5 | 54.9M / 1867M |
+| F2 | opacity-aware tiles (Speedy-Splat) | 318 | 1.53x | 3.38x | 174 | 32 | 72 | 9.5 | 47.4M / 338M |
+| F3 | fused SSIM | 196 | 1.62x | 5.46x | 116 | 32 | 7.9 | 9.6 | 47.4M / 338M |
+| F4 | fused Adam | 196 | 1.00x | 5.46x | 116 | 32 | 7.9 | 9.5 | |
+| F5 | pair-count split (= fast) | 193 | 1.02x | **5.55x** | 112 | 33 | 7.9 | 9.2 | 47.5M / 338M |
+| *gsplat backend* | | *921* | | *1.16x* | *622* | *132* | *73* | *37* | |
+
+Stage columns: per-stage timers on rank 0 (sampled steps, synchronized).
+
+Leave one out of F5:
+
+| Removed | ms/step | Slowdown |
+|---|---|---|
+| warp reduction | 612 | 3.17x |
+| opacity-aware tiles | 360 | 1.86x |
+| fused SSIM | 328 | 1.70x |
+| fused Adam | 193 | 1.00x |
+| pair-count split (F4) | 196 | 1.02x |
+
+- **Multi-GPU pipeline without gsplat's backward: 1.24x** (default → F0).
+  Backward -122 ms, forward render -30, all-to-all -18. Upper bound for the
+  routing alone: F0 also uses gsplat's forward, projection and sort kernels
+  (on 1 GPU 1.13x and 1.29x faster than 3DGS's for forward and sort) and no
+  `get_features` concat.
+- **On top of gsplat's rasterizer: 1.90x** (gsplat backend → F1, 921 → 486).
+  Backward -371 ms, the dense per-(rank, camera) gradients found with nsys
+  (328 ms of add/fill, job 5070645); preprocess 24 → 9 ms, all-to-all
+  37 → 12 ms. This repairs Grendel's gsplat integration; against Grendel's
+  own sparse per-camera routing the gain is the 1.24x above.
+- **Order matters for the backward.** Lane atomics cost about the same with
+  either bounds (backward 625 ms at 1867M intersections, 527 at 338M): the
+  removed pairs have no pixel above alpha 1/255 and are skipped per warp, so
+  the atomics' cost follows the contributing (pair, pixel) count. Tight
+  bounds save mostly forward (121 → 32 ms) and the warp-reduced backward
+  (251 → 174).
+- Tight bounds cut intersections 5.5x but pairs sent only 14% (54.9M →
+  47.4M): most pairs that cross a band border have visible pixels.
+- Fused Adam: no measurable effect at 8M Gaussians per GPU (optimizer step
+  12.4 ms both ways). The 1-GPU comparison (22 against 44 ms) also differed
+  in model shard size; not ablated there.
+- Pair-count split: render imbalance 1.10 → 1.03, 1.5% per step at 4 GPUs
+  (5% at 16 GPUs, jobs 5078169/5078297).
+- Not ablated: the SH evaluation per pair instead of the concat (on 1 GPU
+  10.7 ms of copies per image at 32M; ~2.7 ms per step at 8M per GPU,
+  estimated), and Grendel's halo exchange for SSIM at band borders, which
+  the fast backend drops (zero padding at band borders).
