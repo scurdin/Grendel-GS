@@ -22,6 +22,7 @@
 #                 = 0.457 ep, reset 3000 = 13.7 ep): same counts within 1%
 #                 (job 5087712: 25.14 test PSNR, 2,500,000, 89.7 s; the
 #                 68.5-ep eval falls 2 images after an opacity reset: 6.4)
+#   build         rebuild submodules/grendel-fast first (not in the default)
 # Run a subset with `sbatch --export=ALL,PHASES="unit" test_fast.sbatch`.
 # Expected: ~1 min unit, ~3-4 min per truck run.
 
@@ -37,10 +38,23 @@ srun -u bash <<'EOF'
     set -uxo pipefail
     . $VENV/bin/activate
     cd $HOME/Grendel-GS
+    if [[ " $PHASES " == *" build "* ]]; then
+        # rebuild grendel-fast only (setup.sbatch builds everything); fatal
+        echo "=== build $(date)"
+        export TORCH_CUDA_ARCH_LIST=9.0 MAX_JOBS=64
+        export CUDA_HOME=$(dirname $(dirname $(which nvcc)))
+        GCC_BIN=$(dirname $(ls /user-environment/linux-neoverse_v2/gcc-14.2.0-*/bin/gcc | head -1))
+        export CC=$GCC_BIN/gcc CXX=$GCC_BIN/g++
+        export NVCC_PREPEND_FLAGS="-include cstdint -include cfloat"
+        pip install --no-build-isolation --no-deps submodules/grendel-fast || exit 1
+    fi
     if [[ " $PHASES " == *" unit "* ]]; then
         echo "=== unit $(date)"
         CUDA_VISIBLE_DEVICES=0 python profiling/test_fast_kernels.py < /dev/null
-        echo "unit_exit $?"
+        UNIT=$?
+        echo "unit_exit $UNIT"
+        # with build: a failing test stops the job, so dependent jobs don't run
+        [[ " $PHASES " == *" build "* && $UNIT != 0 ]] && exit 1
         python profiling/test_epoch_schedule.py < /dev/null
         echo "unit_epochs_exit $?"
     fi

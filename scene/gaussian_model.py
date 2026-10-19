@@ -292,7 +292,7 @@ class GaussianModel:
         # fused: one kernel per group instead of PyTorch's foreach launches
         # (44 ms per step at 32M Gaussians on one GH200; profiling.md)
         self.optimizer = torch.optim.Adam(
-            l, lr=0.0, eps=1e-15, fused=args.backend == "fast"
+            l, lr=0.0, eps=1e-15, fused=args.backend == "fast" and args.fast_adam == "fused"
         )
         # self.optimizer = torch.optim.SGD(l, lr=0.0, momentum=0.1)
 

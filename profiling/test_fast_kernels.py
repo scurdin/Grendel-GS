@@ -156,6 +156,29 @@ band, _ = rasterize_to_pixels(means2d[k] - shift, conics[k], colors[k], opac[k],
                               (r1 - r0) * 16, 16, offs, band_ids[2], packed=True)
 check("band rows vs full image rows", band[0], img_ours[1, r0 * 16:r1 * 16], 1e-5)
 
+# ablations: --fast_bounds 3sigma gives gsplat's tile lists; --fast_raster_bwd
+# lane (and the same copy with warp reduction) gives gsplat's gradients
+sq_ids = grendel_fast.isect_tiles_accu(means2d, conics, opac, depths, cids, C, 16, tw, th,
+                                       radii=radii)
+check("3-sigma squares vs gsplat, tiles per pair", sq_ids[0].double(),
+      sigma3_ids[0].double(), 0)
+check("3-sigma squares vs gsplat, sorted keys", sq_ids[1].double(), sigma3_ids[1].double(), 0)
+sq_tiles, _, sq_hist = grendel_fast.tile_rows_and_hist(means2d, conics, opac, cids, C, 16,
+                                                       tw, th, radii=radii)
+check("3-sigma squares, count pass vs isect", sq_tiles.double(), sq_ids[0].double(), 0)
+masks = torch.rand(C, th, tw, device=dev) < 0.8
+offs = isect_offset_encode(ours_ids[1], C, tw, th)
+img_g, _ = rasterize_to_pixels(*leaves, W, H, 16, offs, ours_ids[2], masks=masks, packed=True)
+g_g = torch.autograd.grad((img_g * v_img).sum(), leaves)
+for warp in (False, True):
+    img_l, _ = grendel_fast.rasterize_packed(*leaves, W, H, 16, offs, ours_ids[2],
+                                             masks=masks, warp_reduce=warp)
+    g_l = torch.autograd.grad((img_l * v_img).sum(), leaves)
+    tag = "warp" if warp else "lane"
+    check(f"raster_bwd {tag}: image", img_l, img_g, 0)
+    for name, a, b in zip(["means2d", "conics", "colors", "opacities"], g_l, g_g):
+        check(f"raster_bwd {tag}: grad {name}", a, b, 1e-4)
+
 # brute force: tiles holding a pixel centre with alpha >= 1/255, for 500 pairs
 sel = torch.randperm(len(gids), device=dev)[:500]
 py, px = torch.meshgrid(torch.arange(H, device=dev) + 0.5, torch.arange(W, device=dev) + 0.5,

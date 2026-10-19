@@ -166,6 +166,13 @@ class DistributionParams(ParamGroup):
         # Rasterizer tile size of the fast backend (16 or 8; the split stays on
         # 16-pixel rows).
         self.raster_tile = 16
+        # Ablations of the fast backend, each back to its baseline:
+        # 3-sigma square bounds (gsplat), per-lane gradient atomics in the
+        # raster backward (3DGS), PyTorch SSIM (Grendel), foreach Adam.
+        self.fast_bounds = "tight"  # "tight", "3sigma"
+        self.fast_raster_bwd = "gsplat"  # "gsplat", "lane"
+        self.fast_ssim = "fused"  # "fused", "torch"
+        self.fast_adam = "fused"  # "fused", "foreach"
         self.adjust_strategy_warmp_iterations = -1
         self.save_strategy_history = False
 

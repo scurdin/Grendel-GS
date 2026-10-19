@@ -12,6 +12,11 @@ Per step, on each GPU:
    all_to_all_single (backward: one all_to_all_single and one index_add).
 4. Render each GPU's bands of rows with gsplat's warp-reduced rasterizer, and
    compute the loss on the bands with fused SSIM.
+
+Ablation flags turn single parts back into their baseline: --fast_bounds
+3sigma (gsplat's square bounds), --fast_raster_bwd lane (per-lane gradient
+atomics, as 3DGS), --fast_ssim torch (Grendel's PyTorch SSIM), --fast_adam
+foreach (PyTorch's default Adam), --balance uniform.
 """
 
 import math
@@ -23,6 +28,7 @@ from gsplat import fully_fused_projection, isect_offset_encode, rasterize_to_pix
 import grendel_fast
 import utils.general_utils as utils
 from gaussian_renderer.workload_division import strategies_from_division_pos
+from utils.loss_utils import pixelwise_ssim_with_mask
 
 TILE = 16
 
@@ -83,17 +89,18 @@ def preprocess(cameras, pc, mode="train"):
     if timers is not None:
         timers.start("forward_preprocess_gaussians")
     means = pc.get_xyz
-    cids, gids, _, means2d, depths, conics, _ = fully_fused_projection(
+    cids, gids, radii, means2d, depths, conics, _ = fully_fused_projection(
         means, None, pc.get_rotation, pc.get_scaling, viewmats, Ks, W, H,
         packed=True,
     )
     # Gathers use index_select: its backward is an index_add, while x[idx]'s
     # (index_put with accumulate) sorts the indices first.
     opac_all = pc.get_opacity.squeeze(1)
+    square = utils.get_args().fast_bounds == "3sigma"
     with torch.no_grad():
         n_tiles, rows, hist = grendel_fast.tile_rows_and_hist(
             means2d.detach(), conics.detach(), opac_all.detach()[gids], cids, B,
-            TILE, utils.TILE_X, utils.TILE_Y,
+            TILE, utils.TILE_X, utils.TILE_Y, radii=radii if square else None,
         )
         keep = (n_tiles > 0).nonzero().squeeze(1)
     kept_gids = gids[keep]
@@ -108,6 +115,7 @@ def preprocess(cameras, pc, mode="train"):
         "depths": depths[keep].detach(),
         "opacities": opac_all.index_select(0, kept_gids),
         "row_hist": hist,
+        "radii": radii[keep] if square else None,
     }
     if mode == "train":
         pkg["means2d"].retain_grad()
@@ -189,7 +197,10 @@ def all2all_and_render(pkg, gpuid2tasks, background):
     payload = torch.cat(
         [pkg["means2d"], pkg["conics"], pkg["colors"], pkg["opacities"][:, None]], 1
     )
-    aux = torch.stack([pkg["depths"], pkg["cids"].float()], 1)
+    aux = [pkg["depths"], pkg["cids"].float()]
+    if pkg["radii"] is not None:
+        aux.append(pkg["radii"].float())
+    aux = torch.stack(aux, 1)
 
     if world_size > 1:
         if timers is not None:
@@ -241,19 +252,26 @@ def all2all_and_render(pkg, gpuid2tasks, background):
     f = TILE // rt
     rtiles_w, rtiles_h = (W + rt - 1) // rt, tiles_h * f
     rrows = band_rows * f
+    radii = aux[:, 2].int() if aux.shape[1] > 2 else None
     _, isect_ids, flatten_ids = grendel_fast.isect_tiles_accu(
         means2d.detach(), conics.detach(), opac.detach(), aux[:, 0].contiguous(),
-        lcids, C, rt, rtiles_w, rtiles_h, row_limits=rrows,
+        lcids, C, rt, rtiles_w, rtiles_h, row_limits=rrows, radii=radii,
     )
     offsets = isect_offset_encode(isect_ids, C, rtiles_w, rtiles_h)
     masks = (
         torch.arange(rtiles_h, device="cuda")[None, :, None] < rrows[:, None, None]
     ).expand(C, rtiles_h, rtiles_w)
     bg = None if background is None else background[None].repeat(C, 1)
-    render, _ = rasterize_to_pixels(
-        means2d, conics, colors, opac, W, tiles_h * TILE, rt, offsets,
-        flatten_ids, backgrounds=bg, masks=masks, packed=True,
-    )
+    if utils.get_args().fast_raster_bwd == "lane":
+        render, _ = grendel_fast.rasterize_packed(
+            means2d, conics, colors, opac, W, tiles_h * TILE, rt, offsets,
+            flatten_ids, backgrounds=bg, masks=masks,
+        )
+    else:
+        render, _ = rasterize_to_pixels(
+            means2d, conics, colors, opac, W, tiles_h * TILE, rt, offsets,
+            flatten_ids, backgrounds=bg, masks=masks, packed=True,
+        )
     pkg["n_isects"] = flatten_ids.numel()
     bands = [
         (t[0], t[1], render[i, : band_h[i]].permute(2, 0, 1)) for i, t in enumerate(tasks)
@@ -276,7 +294,11 @@ def loss(bands, cameras):
     for k, _, img in bands:
         gt = torch.clamp(cameras[k].original_image / 255.0, 0.0, 1.0)
         Ll1 = torch.abs(img - gt).sum() / norm
-        ssim = grendel_fast.ssim_map(img[None], gt[None]).sum() / norm
+        if args.fast_ssim == "torch":
+            ones = torch.ones(img.shape[1:], dtype=torch.bool, device="cuda")
+            ssim = pixelwise_ssim_with_mask(img, gt, ones).sum() / norm
+        else:
+            ssim = grendel_fast.ssim_map(img[None], gt[None]).sum() / norm
         loss_sum = loss_sum + (1.0 - args.lambda_dssim) * Ll1 + args.lambda_dssim * (1.0 - ssim)
         losses[k] = [Ll1, ssim]
     if not torch.is_tensor(loss_sum):  # no local bands

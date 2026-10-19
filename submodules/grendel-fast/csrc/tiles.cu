@@ -7,6 +7,10 @@
 //
 // Output format matches gsplat's isect_tiles, so its rasterizer is reused:
 // isect_id = camera | tile | depth bits, flatten_id = pair index.
+//
+// Ablation: with per-pair radii (gsplat's 3-sigma radius of the projection),
+// a pair covers the square of that radius around its mean instead, with
+// gsplat's isect_tiles rounding (the baseline bounds of 3DGS and gsplat).
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -24,12 +28,22 @@ constexpr float T_MARGIN = 1e-3f;
 
 struct Ellipse {
     float px, py, a, b, c, t, det, hx, hy;
+    bool square; // 3-sigma square of half-width hx = hy
 };
+
+__device__ inline bool make_square(const float *mean2d, int32_t radius, Ellipse &e) {
+    e.px = mean2d[0];
+    e.py = mean2d[1];
+    e.hx = e.hy = (float)radius;
+    e.square = true;
+    return radius > 0;
+}
 
 __device__ inline bool make_ellipse(const float *mean2d, const float *conic,
                                     float opac, Ellipse &e) {
     if (!(opac * 255.f > 1.f))
         return false;
+    e.square = false;
     e.px = mean2d[0];
     e.py = mean2d[1];
     e.a = conic[0];
@@ -44,9 +58,19 @@ __device__ inline bool make_ellipse(const float *mean2d, const float *conic,
     return isfinite(e.hx) && isfinite(e.hy);
 }
 
+__device__ inline bool make_bounds(const float *mean2d, const float *conic, float opac,
+                                   const int32_t *radii, int64_t idx, Ellipse &e) {
+    return radii ? make_square(mean2d, radii[idx], e) : make_ellipse(mean2d, conic, opac, e);
+}
+
 // Rows of tiles the ellipse touches, [ty0, ty1), clamped to [0, tile_h).
 __device__ inline void tile_rows(const Ellipse &e, int tile_size, int tile_h,
                                  int &ty0, int &ty1) {
+    if (e.square) {
+        ty0 = max(0, (int)floorf((e.py - e.hy) / tile_size));
+        ty1 = min(tile_h, (int)ceilf((e.py + e.hy) / tile_size));
+        return;
+    }
     ty0 = max(0, (int)floorf((e.py - e.hy) / tile_size));
     ty1 = min(tile_h, (int)floorf((e.py + e.hy) / tile_size) + 1);
 }
@@ -54,6 +78,11 @@ __device__ inline void tile_rows(const Ellipse &e, int tile_size, int tile_h,
 // Columns of tiles the ellipse touches within tile row ty, [tx0, tx1).
 __device__ inline void tile_cols(const Ellipse &e, int ty, int tile_size,
                                  int tile_w, int &tx0, int &tx1) {
+    if (e.square) {
+        tx0 = max(0, (int)floorf((e.px - e.hx) / tile_size));
+        tx1 = min(tile_w, (int)ceilf((e.px + e.hx) / tile_size));
+        return;
+    }
     float dy0 = fmaxf(ty * tile_size - e.py, -e.hy);
     float dy1 = fminf((ty + 1) * tile_size - e.py, e.hy);
     // x-range at height dy: (-b dy -+ sqrt(a t - det dy^2)) / a. The lower
@@ -80,6 +109,7 @@ __device__ inline void tile_cols(const Ellipse &e, int ty, int tile_size,
 __global__ void count_kernel(int64_t nnz, const float *__restrict__ means2d,
                              const float *__restrict__ conics,
                              const float *__restrict__ opacities,
+                             const int32_t *__restrict__ radii,
                              const int64_t *__restrict__ camera_ids,
                              const int32_t *__restrict__ row_limits, int C,
                              int tile_size, int tile_w, int tile_h,
@@ -99,7 +129,7 @@ __global__ void count_kernel(int64_t nnz, const float *__restrict__ means2d,
         Ellipse e;
         int count = 0, ty0 = 0, ty1 = 0;
         int cid = camera_ids[idx];
-        if (make_ellipse(means2d + 2 * idx, conics + 3 * idx, opacities[idx], e)) {
+        if (make_bounds(means2d + 2 * idx, conics + 3 * idx, opacities[idx], radii, idx, e)) {
             int lim = row_limits ? row_limits[cid] : tile_h;
             tile_rows(e, tile_size, lim, ty0, ty1);
             for (int ty = ty0; ty < ty1; ++ty) {
@@ -133,6 +163,7 @@ __global__ void count_kernel(int64_t nnz, const float *__restrict__ means2d,
 __global__ void emit_kernel(int64_t nnz, const float *__restrict__ means2d,
                             const float *__restrict__ conics,
                             const float *__restrict__ opacities,
+                            const int32_t *__restrict__ radii,
                             const float *__restrict__ depths,
                             const int64_t *__restrict__ camera_ids,
                             const int32_t *__restrict__ row_limits, int tile_size,
@@ -147,7 +178,7 @@ __global__ void emit_kernel(int64_t nnz, const float *__restrict__ means2d,
     if (cum_tiles[idx] == cur)
         return;
     Ellipse e;
-    if (!make_ellipse(means2d + 2 * idx, conics + 3 * idx, opacities[idx], e))
+    if (!make_bounds(means2d + 2 * idx, conics + 3 * idx, opacities[idx], radii, idx, e))
         return;
     int64_t cid = camera_ids[idx];
     int lim = row_limits ? row_limits[cid] : tile_h;
@@ -177,11 +208,17 @@ int bit_width(uint32_t x) { return (int)floor(log2((double)x)) + 1; }
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
 tile_rows_and_hist(const torch::Tensor &means2d, const torch::Tensor &conics,
                    const torch::Tensor &opacities, const torch::Tensor &camera_ids,
+                   const c10::optional<torch::Tensor> &radii,
                    int64_t C, int64_t tile_size, int64_t tile_w, int64_t tile_h) {
     CHECK_INPUT(means2d);
     CHECK_INPUT(conics);
     CHECK_INPUT(opacities);
     CHECK_INPUT(camera_ids);
+    const int32_t *rad = nullptr;
+    if (radii.has_value()) {
+        CHECK_INPUT(radii.value());
+        rad = radii.value().data_ptr<int32_t>();
+    }
     const at::cuda::OptionalCUDAGuard guard(device_of(means2d));
     int64_t nnz = means2d.size(0);
     auto iopt = means2d.options().dtype(torch::kInt32);
@@ -198,7 +235,7 @@ tile_rows_and_hist(const torch::Tensor &means2d, const torch::Tensor &conics,
     int64_t blocks = std::min<int64_t>((nnz + N_THREADS - 1) / N_THREADS, 8 * sms);
     count_kernel<<<blocks, N_THREADS, shared_hist ? smem : 0, stream>>>(
         nnz, means2d.data_ptr<float>(), conics.data_ptr<float>(),
-        opacities.data_ptr<float>(), camera_ids.data_ptr<int64_t>(), nullptr, C,
+        opacities.data_ptr<float>(), rad, camera_ids.data_ptr<int64_t>(), nullptr, C,
         tile_size, tile_w, tile_h, tiles.data_ptr<int32_t>(),
         rows.data_ptr<int32_t>(), hist.data_ptr<int32_t>(), shared_hist);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -211,7 +248,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
 isect_tiles_accu(const torch::Tensor &means2d, const torch::Tensor &conics,
                  const torch::Tensor &opacities, const torch::Tensor &depths,
                  const torch::Tensor &camera_ids,
-                 const c10::optional<torch::Tensor> &row_limits, int64_t C,
+                 const c10::optional<torch::Tensor> &row_limits,
+                 const c10::optional<torch::Tensor> &radii, int64_t C,
                  int64_t tile_size, int64_t tile_w, int64_t tile_h) {
     CHECK_INPUT(means2d);
     CHECK_INPUT(conics);
@@ -222,6 +260,11 @@ isect_tiles_accu(const torch::Tensor &means2d, const torch::Tensor &conics,
     if (row_limits.has_value()) {
         CHECK_INPUT(row_limits.value());
         lim = row_limits.value().data_ptr<int32_t>();
+    }
+    const int32_t *rad = nullptr;
+    if (radii.has_value()) {
+        CHECK_INPUT(radii.value());
+        rad = radii.value().data_ptr<int32_t>();
     }
     const at::cuda::OptionalCUDAGuard guard(device_of(means2d));
     auto stream = at::cuda::getCurrentCUDAStream();
@@ -241,7 +284,7 @@ isect_tiles_accu(const torch::Tensor &means2d, const torch::Tensor &conics,
             std::min<int64_t>((nnz + N_THREADS - 1) / N_THREADS, 8 * sms);
         count_kernel<<<blocks, N_THREADS, 0, stream>>>(
             nnz, means2d.data_ptr<float>(), conics.data_ptr<float>(),
-            opacities.data_ptr<float>(), camera_ids.data_ptr<int64_t>(), lim, C,
+            opacities.data_ptr<float>(), rad, camera_ids.data_ptr<int64_t>(), lim, C,
             tile_size, tile_w, tile_h, tiles.data_ptr<int32_t>(), nullptr,
             nullptr, false);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -256,7 +299,7 @@ isect_tiles_accu(const torch::Tensor &means2d, const torch::Tensor &conics,
 
     emit_kernel<<<(nnz + N_THREADS - 1) / N_THREADS, N_THREADS, 0, stream>>>(
         nnz, means2d.data_ptr<float>(), conics.data_ptr<float>(),
-        opacities.data_ptr<float>(), depths.data_ptr<float>(),
+        opacities.data_ptr<float>(), rad, depths.data_ptr<float>(),
         camera_ids.data_ptr<int64_t>(), lim, tile_size, tile_w, tile_h,
         tile_n_bits, cum.data_ptr<int64_t>(), isect_ids.data_ptr<int64_t>(),
         flatten_ids.data_ptr<int32_t>());

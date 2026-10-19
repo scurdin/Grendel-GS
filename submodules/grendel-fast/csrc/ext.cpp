@@ -3,13 +3,15 @@
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
 tile_rows_and_hist(const torch::Tensor &means2d, const torch::Tensor &conics,
                    const torch::Tensor &opacities, const torch::Tensor &camera_ids,
-                   int64_t C, int64_t tile_size, int64_t tile_w, int64_t tile_h);
+                   const c10::optional<torch::Tensor> &radii, int64_t C,
+                   int64_t tile_size, int64_t tile_w, int64_t tile_h);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
 isect_tiles_accu(const torch::Tensor &means2d, const torch::Tensor &conics,
                  const torch::Tensor &opacities, const torch::Tensor &depths,
                  const torch::Tensor &camera_ids,
-                 const c10::optional<torch::Tensor> &row_limits, int64_t C,
+                 const c10::optional<torch::Tensor> &row_limits,
+                 const c10::optional<torch::Tensor> &radii, int64_t C,
                  int64_t tile_size, int64_t tile_w, int64_t tile_h);
 
 torch::Tensor sh_packed_fwd(int64_t deg, const torch::Tensor &gids,
@@ -28,10 +30,21 @@ void sparse_adam_step(torch::Tensor &param, const torch::Tensor &grad,
                       const torch::Tensor &rows, double lr, double beta1,
                       double beta2, double eps, int64_t step);
 
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+raster_bwd(const torch::Tensor &means2d, const torch::Tensor &conics,
+           const torch::Tensor &colors, const torch::Tensor &opacities,
+           const c10::optional<torch::Tensor> &backgrounds,
+           const c10::optional<torch::Tensor> &masks, int64_t image_width,
+           int64_t image_height, int64_t tile_size, const torch::Tensor &tile_offsets,
+           const torch::Tensor &flatten_ids, const torch::Tensor &render_alphas,
+           const torch::Tensor &last_ids, const torch::Tensor &v_render_colors,
+           const torch::Tensor &v_render_alphas, bool warp_reduce);
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("tile_rows_and_hist", &tile_rows_and_hist);
     m.def("isect_tiles_accu", &isect_tiles_accu);
     m.def("sh_packed_fwd", &sh_packed_fwd);
     m.def("sh_packed_bwd", &sh_packed_bwd);
     m.def("sparse_adam_step", &sparse_adam_step);
+    m.def("raster_bwd", &raster_bwd);
 }
