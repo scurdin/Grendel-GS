@@ -673,3 +673,34 @@ under nsys (cache flushes between passes).
   over-densifies early: 1.4x the threshold run's count at 7k images and
   1 dB lower PSNR, 0.35 dB lower at the end. Linear is now the default.
 - Expect ±0.2-0.3 dB between runs on this 21-view test set (insights.md).
+
+### Count limit on one node (job 5097667, `limit_fast.sbatch`)
+
+Rubble, 4 GPUs (95.6 GiB each), bsz 16, sweep flags, `--budget 300e6`
+(+10M per epoch). Grendel's guard stops densification once the peak reserved
+memory on a GPU passes 90%. Table: `profiling/analyze_limit.py`.
+
+| N | peak reserved (max rank) | median step | images/s |
+|---|---|---|---|
+| 8M (ep 1) | 11 GB | 137 ms | 87 |
+| 49M (ep 5) | 28 GB | 156 ms | 55* |
+| 99M (ep 10) | 53 GB | 280 ms | 28* |
+| 156M (ep 16, guard) | 86 GB | 435 ms | 20* |
+| 156M (ep 30, steady) | 82 GB | 365 ms | 44 |
+
+\* includes densification at that count (mean step about 2x the median).
+
+- Limit: **156.3M** at 0.9. Training, evaluation and saving then ran 14
+  more epochs; no allocator retries, peak allocated 77 GB.
+- Memory: about 0.49 GB per 1M Gaussians (peak reserved per GPU, total
+  count); the healthy 32M run gives 0.42 (7.3 GB + 0.42 GB/M).
+- Host: `free` counts HBM on GH200 (850 GiB per node). Used memory peaked at
+  819 GB during the final evaluation and save, against ~500 GB while
+  training. Little headroom for a larger save on one node.
+- Quality is **invalid**: test PSNR 13.1 / 12.8 / 12.1 at epochs 10 / 20 / 30.
+  Training loss rises from 0.18 to 0.23 over epochs 1-3, at 8-28M, where the
+  32M run (+1M per epoch) falls from 0.17 to 0.15. Growth of +0.58M per step
+  (+42% at the first step against +4% in the 32M run) outruns the
+  optimization. The model also has ~3x the intersections per Gaussian of the
+  32M run, so the memory and step times above are upper bounds.
+- Open: a 156M sweep point grows at +5M per epoch, between the two rates.
