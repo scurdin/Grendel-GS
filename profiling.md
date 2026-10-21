@@ -705,7 +705,7 @@ memory on a GPU passes 90%. Table: `profiling/analyze_limit.py`.
   32M run, so the memory and step times above are upper bounds.
 - Open: a 156M sweep point grows at +5M per epoch, between the two rates.
 
-### Ablation: what each part buys (job 5098517, `ablate_fast.sbatch`)
+### Ablation: what each part buys (jobs 5098517, 5112905; `ablate_fast.sbatch`)
 
 Rubble, 31.9M (EXP 7 1-node checkpoint), 4 GPUs, bsz 16, first 600 views,
 200 steps per run, mean ms per step without timer-sampled steps and the first
@@ -725,8 +725,8 @@ Cumulative, from the default backend:
 | F1 | warp-reduced backward (gsplat) | 486 | 1.77x | 2.21x | 251 | 121 | 72 | 11.5 | 54.9M / 1867M |
 | F2 | opacity-aware tiles (Speedy-Splat) | 318 | 1.53x | 3.38x | 174 | 32 | 72 | 9.5 | 47.4M / 338M |
 | F3 | fused SSIM | 196 | 1.62x | 5.46x | 116 | 32 | 7.9 | 9.6 | 47.4M / 338M |
-| F4 | fused Adam | 196 | 1.00x | 5.46x | 116 | 32 | 7.9 | 9.5 | |
-| F5 | pair-count split (= fast) | 193 | 1.02x | **5.55x** | 112 | 33 | 7.9 | 9.2 | 47.5M / 338M |
+| F4 | fused Adam | 188 | 1.04x | 5.70x | 114 | 32 | 7.9 | 9.5 | 47.4M / 338M |
+| F5 | pair-count split (= fast) | 184 | 1.02x | **5.82x** | 111 | 33 | 7.9 | 9.2 | 47.5M / 338M |
 | *gsplat backend* | | *921* | | *1.16x* | *622* | *132* | *73* | *37* | |
 
 Stage columns: per-stage timers on rank 0 (sampled steps, synchronized).
@@ -735,11 +735,19 @@ Leave one out of F5:
 
 | Removed | ms/step | Slowdown |
 |---|---|---|
-| warp reduction | 612 | 3.17x |
-| opacity-aware tiles | 360 | 1.86x |
-| fused SSIM | 328 | 1.70x |
-| fused Adam | 193 | 1.00x |
-| pair-count split (F4) | 196 | 1.02x |
+| warp reduction | 605 | 3.28x |
+| opacity-aware tiles | 376 (median 353) | 2.04x |
+| fused SSIM | 324 | 1.76x |
+| fused Adam | 193 | 1.05x |
+| pair-count split (F4) | 188 | 1.02x |
+
+F4, F5 and the leave-one-out runs except fused Adam are from job 5112905. In
+job 5098517 they ran with foreach Adam: `load_state_dict` restores the saved
+param groups' `fused` flag, so a default-backend checkpoint turned fused Adam
+off (fixed in `GaussianModel.restore`). All other steady-state numbers in this
+file that start from that checkpoint without `--fresh_optimizer` (e.g. 4, 8
+and 16 GPUs, jobs 5078101-5078297) also ran with foreach Adam, ~6 ms per step
+slower at 4 GPUs. Full training runs start from scratch and are not affected.
 
 - **Multi-GPU pipeline without gsplat's backward: 1.24x** (default → F0).
   Backward -122 ms, forward render -30, all-to-all -18. Upper bound for the
@@ -751,6 +759,10 @@ Leave one out of F5:
   (328 ms of add/fill, job 5070645); preprocess 24 → 9 ms, all-to-all
   37 → 12 ms. This repairs Grendel's gsplat integration; against Grendel's
   own sparse per-camera routing the gain is the 1.24x above.
+- **Routing and warp reduction interact.** As a 2x2 (ms/step): Grendel's
+  routing 1072 (lane atomics) / 921 (warp reduction); new routing 862 / 486.
+  Warp reduction gains 1.16x with Grendel's routing and 1.77x with the new
+  one.
 - **Order matters for the backward.** Lane atomics cost about the same with
   either bounds (backward 625 ms at 1867M intersections, 527 at 338M): the
   removed pairs have no pixel above alpha 1/255 and are skipped per warp, so
@@ -759,10 +771,9 @@ Leave one out of F5:
   (251 → 174).
 - Tight bounds cut intersections 5.5x but pairs sent only 14% (54.9M →
   47.4M): most pairs that cross a band border have visible pixels.
-- Fused Adam: no measurable effect at 8M Gaussians per GPU (optimizer step
-  12.4 ms both ways). The 1-GPU comparison (22 against 44 ms) also differed
-  in model shard size; not ablated there.
-- Pair-count split: render imbalance 1.10 → 1.03, 1.5% per step at 4 GPUs
+- Fused Adam: optimizer step 12.4 → 6.6 ms per step at 8M Gaussians per
+  GPU (1.04x end to end).
+- Pair-count split: render imbalance 1.10 → 1.03, 2% per step at 4 GPUs
   (5% at 16 GPUs, jobs 5078169/5078297).
 - Not ablated: the SH evaluation per pair instead of the concat (on 1 GPU
   10.7 ms of copies per image at 32M; ~2.7 ms per step at 8M per GPU,
