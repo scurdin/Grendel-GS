@@ -19,6 +19,9 @@
 #   MODE=budget     --budget $BUDGET (default 32M), SCHEDULE=taming|linear
 #   ITERS           images to train (default 200000; e.g. 50000 for the
 #                   densification phase only)
+#   SRC             checkout to run (default ~/Grendel-GS), e.g. a git worktree
+#                   of a commit, so later edits don't reach a queued job
+#   EXTRA_ARGS      more train.py arguments
 # e.g. `sbatch --export=ALL,MODE=budget,BUDGET=32000000 train_rubble_fast.sbatch`
 
 set -euxo pipefail
@@ -28,6 +31,8 @@ export MODE=${MODE:-threshold}
 export BUDGET=${BUDGET:-32000000}
 export ITERS=${ITERS:-200000}
 export SCHEDULE=${SCHEDULE:-linear}
+export SRC=${SRC:-$HOME/Grendel-GS} EXTRA_ARGS=${EXTRA_ARGS:-}
+git -C $SRC log -1 --format="commit %h %s" || true
 TAG=$MODE; [ $MODE = budget ] && TAG=budget$((BUDGET / 1000000))M_$SCHEDULE
 [ $ITERS != 200000 ] && TAG=${TAG}_$((ITERS / 1000))k
 export OUT=/capstor/scratch/cscs/scurdin/output/rubble_fast_${TAG}_$SLURM_JOB_ID
@@ -36,7 +41,7 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 srun -u bash <<'EOF'
     . $VENV/bin/activate
-    cd $HOME/Grendel-GS
+    cd $SRC
     python -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=4 \
         train.py -s $DATA --model_path $OUT --backend fast $EXTRA \
         --llffhold 83 --eval --bsz 16 --iterations $ITERS \
@@ -45,7 +50,7 @@ srun -u bash <<'EOF'
         --log_interval 1000 \
         --test_iterations $(for i in 7000 15000 30000 50000 100000 150000 $ITERS; do [ $i -le $ITERS ] && echo -n "$i "; done) \
         --save_iterations $ITERS \
-        --enable_timer --end2end_time --check_gpu_memory < /dev/null
+        --enable_timer --end2end_time --check_gpu_memory $EXTRA_ARGS < /dev/null
 EOF
 
 LOG=$OUT/python_ws=4_rk=0.log
@@ -56,4 +61,4 @@ for PLY in $OUT/point_cloud/iteration_*/point_cloud_rk*_ws4.ply; do
     TOTAL=$((TOTAL + $(head -c 4096 $PLY | grep -a -m1 '^element vertex' | awk '{print $3}')))
 done
 echo "final gaussians: $TOTAL"
-python3 $HOME/Grendel-GS/profiling/analyze_timers.py $OUT || true
+python3 $SRC/profiling/analyze_timers.py $OUT || true

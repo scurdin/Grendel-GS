@@ -779,3 +779,117 @@ slower at 4 GPUs. Full training runs start from scratch and are not affected.
   10.7 ms of copies per image at 32M; ~2.7 ms per step at 8M per GPU,
   estimated), and Grendel's halo exchange for SSIM at band borders, which
   the fast backend drops (zero padding at band borders).
+
+## Faster backend (branch `faster`)
+
+Five changes on top of `--backend fast`, each with a flag back to the
+previous version (`gaussian_renderer/fast.py`; kernels in
+`submodules/grendel-fast/csrc`). Images and tile lists are bit-identical to
+the `fast` branch's; gradients agree to float rounding.
+
+1. **Warp-autonomous rasterizer** (`raster.cu`, `--fast_raster gsplat` to
+   undo). Tile lists stay 16x16 (same sort), but each warp owns an 8x8 pixel
+   rect (2 pixels per lane, rows y and y+4) and walks the tile's list on its
+   own, 32 entries at a time:
+   - each lane loads one entry and tests its alpha = 1/255 ellipse against
+     the warp's rect (AccuTile's exact x-range, here per warp rect); one
+     ballot gives the entries the warp evaluates. Culling at 8x8 without
+     sorting 8x8 keys; no block barriers.
+   - backward: gradients of two Gaussians (2 x 9 values) are summed over the
+     warp with one reduce-scatter butterfly (20 shuffles instead of 90),
+     after which 18 lanes hold one total each and issue their atomics in one
+     instruction. gsplat (and DISTWAR's butterfly mode, Durvasula et al.
+     2023) reduce each value separately to lane 0.
+   - sigma is evaluated with explicit `__fmul_rn`/`__fmaf_rn` in gsplat's
+     order: left to the compiler, unrolling over 2 pixels changed the FMA
+     contraction, and 1-ulp differences flipped some pixels' `T <= 1e-4`
+     termination (images differed by up to 3e-2 at a few pixels). Forward
+     and backward must also agree on every alpha >= 1/255 decision.
+2. **Depth-presorted tile lists** (`tiles.cu: isect_tiles_sorted`,
+   `--fast_sort keys64`). Pairs are radix-sorted by depth once (32-bit keys,
+   ~12M per GPU), intersections emitted in that order with 32-bit
+   (camera, tile) keys and sorted stably (3 passes instead of 7 on 64-bit
+   keys over ~85M). Both sorts are stable, so the order, ties included, is
+   the 64-bit sort's.
+3. **Fused routing** (`route.cu`, `--fast_route separate`): one kernel
+   gathers the pairs to send straight into the all-to-all buffer (payload,
+   depth, camera id), one all-to-all instead of two; the backward scatters
+   the 9 gradient columns into the pair arrays' gradients. Destinations are
+   the nonzeros of a [rank, pair] mask (replaces repeat_interleave, a stable
+   argsort and bincount; same order; not flagged).
+4. **Band L1 + SSIM** (`fused_ssim/band_loss.cu`, `--fast_ssim fused`): one
+   kernel pair over all bands of the step, on the rasterizer's [C, H, W, 3]
+   output and the uint8 ground truth. The forward accumulates the SSIM and
+   L1 sums per band (no maps written), the backward takes their gradients
+   and writes d loss / d render with the L1 term. Removes the per-band
+   permute copies, x/255 and abs/sign kernels, and the zero-filled full-size
+   gradient per band slice that autograd added up.
+5. **Coalesced SH backward** (`sh.cu`, `--fast_sh_bwd pair`): 16 lanes per
+   pair, one per coefficient, so a pair's 48 gradient atomics hit 192
+   contiguous bytes.
+
+Exactness: the per-warp cull and the tile lists use `det = ac - b^2` via
+Kahan's FMA difference and inflate t = 2 ln(255 opacity) by 2e-6 per unit of
+the conic's condition number `ac/det`. With the plain float `det`, thin
+Gaussians lost boundary pixels (2e-3 image error on Rubble, job 5113369).
+
+### Rasterizer on dumped Rubble inputs (`bench_raster.sbatch`)
+
+Rank 0's inputs of two training steps (4 GPUs, bsz 16, 31.9M; 4-5 bands of
+4591x3440, 82-85M intersections; job 5113309), 1 GPU, kernel times:
+
+| | fwd ms | bwd ms | fwd+bwd vs gsplat |
+|---|---|---|---|
+| gsplat (`rasterize_to_pixels`) | 22.6-23.1 | 75.6-77.0 | 1.00x |
+| warp, 1 px/lane, no cull | 20.6-21.2 | 43.1-44.2 | 1.53x |
+| warp, 1 px/lane | 13.9-14.5 | 37.5-39.4 | 1.85-1.92x |
+| warp, 2 px/lane (default) | 12.5-12.9 | 29.2-30.4 | **2.30-2.37x** |
+
+Job 5113620; images equal gsplat's bit for bit, gradients to a relative L2
+error of ~1e-5 (`profiling/bench_raster.py`).
+
+ncu (`--set full`, first dump; jobs 5113442, 5113620):
+
+| | instr. (G) | IPC | SM % | regs | occupancy (ach. / theor.) |
+|---|---|---|---|---|---|
+| gsplat bwd, per image (job 5090608) | 16-17 | 3.3 | 85-88 | 48 | 58 / 62.5 |
+| warp bwd, 1 px/lane, 5 bands | 37.8 | 3.4 | 85 | 67 | 34 / 37.5 |
+| warp bwd, 2 px/lane, 5 bands | 27.1 | 3.5 | 88 | 71 | 39 / 44 |
+| warp fwd, 2 px/lane, 5 bands | 11.9 | 3.6 | 90 | 46 | 57 / 62.5 |
+
+- Both kernels are issue-bound; gains come from fewer instructions.
+- Culling: gsplat's backward evaluated alpha for 114.5M (warp, Gaussian)
+  pairs per image of which 54% had a valid lane; after the per-warp cull
+  98.4% of evaluated pairs have one (1 px/lane, 8x4 rects).
+- In gsplat's backward the warp reduction and lane-0 atomics took 47% of
+  stall samples; with the pair butterfly, shuffles are 4.6% of the
+  instructions.
+- Register caps (`__launch_bounds__` for 4 or 5 blocks per SM) did not help
+  (job 5113442).
+
+### Per step on Rubble (`ablate_fast.sbatch`, job 5113619)
+
+31.9M, 4 GPUs, bsz 16, first 600 views, 200 steps per run; cumulative:
+
+| Run | Adds | ms/step | Step | backward | fwd render | all-to-all |
+|---|---|---|---|---|---|---|
+| F5 | fast backend (with the mask routing) | 180.2 | | 110.8 | 32.7 | 4.7 |
+| F6 | + coalesced SH backward (job 5113550) | 182.1* | 1.02x* | | | |
+| F7 | + warp rasterizer | 119.5 | 1.51x | 59.4 | 22.3 | 4.7 |
+| F8 | + depth-presorted lists | 116.1 | 1.03x | 58.8 | 19.9 | 4.7 |
+| F9 | + fused routing | 114.4 | 1.01x | 58.7 | 20.1 | 5.8 |
+| F10 | + band L1 + SSIM | **105.4** | 1.09x | 49.6 | 20.1 | 5.7 |
+
+\* job 5113550, before the mask routing: F5 185.5, F6 182.1, F7 123.2.
+
+- **1.71x per step** over the `fast` branch in the same job (1.76x against
+  its 185.5 ms with the old routing); 10.2x the default backend (1072).
+- The mask routing alone: all-to-all stage 9.2 → 4.7 ms, 185.5 → 180.2.
+- Peak memory per GPU unchanged (~22 GB).
+- Left per step (F10, rank 0 timers): backward 50, forward render 20,
+  preprocess 9, loss 8, optimizer 7, load cameras 6, all-to-all 6 ms.
+
+### Quality
+
+- Truck, 30k, 4 GPUs (job 5113618): 25.33 test PSNR, 2.45M Gaussians, 63.7 s
+  (`fast` branch: 25.36, 93.5 s, job 5077852; default backend 25.40-25.43).

@@ -1079,7 +1079,8 @@ class GaussianModel:
             )
         self.prune_points(prune_mask)
 
-        torch.cuda.empty_cache()
+        if not utils.get_args().densify_keep_cache:
+            torch.cuda.empty_cache()
 
     def densify_and_prune_budget(self, target, min_opacity, extent, max_screen_size):
         """Prune, then grow the total count over all ranks to `target`.
@@ -1124,7 +1125,8 @@ class GaussianModel:
                 int(target), n_total, int(prune_mask.sum().item()), local_add
             )
         )
-        torch.cuda.empty_cache()
+        if not utils.get_args().densify_keep_cache:
+            torch.cuda.empty_cache()
 
     @torch.no_grad()
     def sparse_adam_step(self, rows):
