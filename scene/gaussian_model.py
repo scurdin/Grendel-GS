@@ -1079,7 +1079,7 @@ class GaussianModel:
             )
         self.prune_points(prune_mask)
 
-        if not utils.get_args().densify_keep_cache:
+        if utils.get_args().densify_empty_cache or utils.get_args().backend != "fast":
             torch.cuda.empty_cache()
 
     def densify_and_prune_budget(self, target, min_opacity, extent, max_screen_size):
@@ -1125,7 +1125,7 @@ class GaussianModel:
                 int(target), n_total, int(prune_mask.sum().item()), local_add
             )
         )
-        if not utils.get_args().densify_keep_cache:
+        if utils.get_args().densify_empty_cache or utils.get_args().backend != "fast":
             torch.cuda.empty_cache()
 
     @torch.no_grad()

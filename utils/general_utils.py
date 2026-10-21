@@ -480,6 +480,11 @@ def safe_state(silent):
     random.seed(0)
     np.random.seed(0)
     torch.manual_seed(0)
+    if os.environ.get("GRENDEL_FILL_UNINIT"):
+        # debugging: fill every uninitialized allocation (torch.empty, also
+        # in extensions) with NaN, so reads of unwritten memory show up
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        torch.utils.deterministic.fill_uninitialized_memory = True
     global LOCAL_RANK
     torch.cuda.set_device(torch.device("cuda", LOCAL_RANK))
 

@@ -130,9 +130,12 @@ class OptimizationParams(ParamGroup):
         self.opacity_reset_until_iter = -1
         self.random_background = False
         self.min_opacity = 0.005
-        # Keep PyTorch's cached GPU memory after densification instead of
-        # releasing it (torch.cuda.empty_cache) every densification step.
-        self.densify_keep_cache = False
+        # Release PyTorch's cached GPU memory (torch.cuda.empty_cache) after
+        # each densification step, as Grendel does; always on for the default
+        # and gsplat backends. On Rubble with the fast backend the releases
+        # and re-allocations cost 1.7x in the densification phase (jobs
+        # 5113748, 5113749), without effect on quality.
+        self.densify_empty_cache = False
         # Final Gaussian count (fast backend). 0: Grendel's gradient threshold.
         # Otherwise densification adds the top-scoring Gaussians to follow a
         # count schedule (budget_schedule) up to this budget at densify_until_iter.

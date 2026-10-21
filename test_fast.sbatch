@@ -22,6 +22,12 @@
 #                 = 0.457 ep, reset 3000 = 13.7 ep): same counts within 1%
 #                 (job 5087712: 25.14 test PSNR, 2,500,000, 89.7 s; the
 #                 68.5-ep eval falls 2 images after an opacity reset: 6.4)
+#   truck_rep4    truck_fast4 again (run-to-run spread)
+#   truck_keep4   truck_fast4 with --densify_empty_cache (Grendel's default)
+#   truck_nan4    truck_fast4 with GRENDEL_FILL_UNINIT=1: every uninitialized
+#                 allocation is NaN, so reads of unwritten memory break it
+#                 (job 5113874: 25.36 test PSNR, as truck_fast4 / truck_rep4
+#                 25.33 / 25.36)
 #   build         rebuild submodules/grendel-fast first (not in the default)
 # Run a subset with `sbatch --export=ALL,PHASES="unit" test_fast.sbatch`.
 # Expected: ~1 min unit, ~3-4 min per truck run.
@@ -61,11 +67,14 @@ srun -u bash <<'EOF'
     TRUCK_ARGS="-s $TRUCK --backend fast --iterations 30000 --eval
         --log_interval 250 --test_iterations 7000 15000 30000
         --save_iterations 30000 --enable_timer --end2end_time --check_gpu_memory"
-    for RUN in truck_fast4 truck_budget4 truck_fast1 truck_epochs4; do
+    for RUN in truck_fast4 truck_budget4 truck_fast1 truck_epochs4 truck_rep4 truck_keep4 truck_nan4; do
         [[ " $PHASES " == *" $RUN "* ]] || continue
         echo "=== $RUN $(date)"
+        unset GRENDEL_FILL_UNINIT
         case $RUN in
-            truck_fast4) NP=4; EXTRA="" ;;
+            truck_fast4|truck_rep4) NP=4; EXTRA="" ;;
+            truck_keep4) NP=4; EXTRA="--densify_empty_cache" ;;
+            truck_nan4) NP=4; EXTRA=""; export GRENDEL_FILL_UNINIT=1 ;;
             truck_budget4) NP=4; EXTRA="--budget 2500000" ;;
             truck_fast1) NP=1; EXTRA="" ;;
             truck_epochs4) NP=4; EXTRA="--budget 2500000 --epochs 137
@@ -80,7 +89,7 @@ srun -u bash <<'EOF'
     done
 EOF
 
-for RUN in truck_fast4 truck_budget4 truck_fast1 truck_epochs4; do
+for RUN in truck_fast4 truck_budget4 truck_fast1 truck_epochs4 truck_rep4 truck_keep4 truck_nan4; do
     LOG=$(ls $OUT/$RUN/python_ws=*_rk=0.log 2>/dev/null | head -1 || true)
     [ -n "$LOG" ] || continue
     echo "--- $RUN"
