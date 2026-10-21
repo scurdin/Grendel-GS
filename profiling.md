@@ -889,7 +889,38 @@ ncu (`--set full`, first dump; jobs 5113442, 5113620):
 - Left per step (F10, rank 0 timers): backward 50, forward render 20,
   preprocess 9, loss 8, optimizer 7, load cameras 6, all-to-all 6 ms.
 
-### Quality
+### Full training and quality
 
+Rubble, EXP 7 arguments, `--budget 32e6` linear, 1 node, 200k images
+(`train_rubble_fast.sbatch`):
+
+| | Test PSNR | Gaussians | Training time | Job |
+|---|---|---|---|---|
+| `fast` branch | 27.74 | 32,000,000 | 2532 s (42.2 min) | 5078276 |
+| `faster`, 5c75fca | 27.61 | 32,000,000 | 1542 s (25.7 min) | 5113630 |
+| `faster`, 7ab38d0 (cache kept) | 27.68 | 32,000,000 | **1325 s (22.1 min)** | 5113933 |
+
+- 7ab38d0 (current): **1.91x end to end** over the `fast` branch, 10.7x
+  over the default backend (3h57m, 27.50) on the same node, 3.4x faster
+  than the default backend on 4 nodes (76 min, 27.71). Per step: 103 ms
+  while densifying, 112 just after, 108 late (rank 0, timer-sampled).
+- 5c75fca (cache released after each densification): 1.64x end to end. Test PSNR at 15k-150k images was higher
+  than the `fast` run's at every evaluation (e.g. 26.82 against 26.73 at
+  100k), the final 0.13 dB lower: within the ±0.2-0.3 dB run-to-run spread on
+  this 21-view test set.
+- Densification phase (first 50k images): 253 ms per step against 116 after.
+  `densify_and_prune` took ~210 ms per call (495 calls), mostly
+  `torch.cuda.empty_cache()`; the re-allocations it forces show up in the
+  next steps' timers (loss 46 ms per step there, 8 after).
+  Densification phase alone (ITERS=50000), with and without the release:
+  315 s against 541 s, `densify_and_prune` 37 against 213 ms (jobs 5113748,
+  5113749). The fast backend no longer releases the cache
+  (`--densify_empty_cache` restores it).
+- Runs are not deterministic (atomics; the count of the threshold rule
+  differs). Truck, identical runs: 25.33 / 25.36; with every uninitialized
+  allocation filled with NaN (`GRENDEL_FILL_UNINIT=1`, PyTorch's
+  `fill_uninitialized_memory`): 25.36, so no kernel reads unwritten memory
+  (job 5113874). The 50k runs' 24.06 / 24.91 at 50k images (shortly after
+  an opacity reset) are this noise.
 - Truck, 30k, 4 GPUs (job 5113618): 25.33 test PSNR, 2.45M Gaussians, 63.7 s
   (`fast` branch: 25.36, 93.5 s, job 5077852; default backend 25.40-25.43).
