@@ -104,7 +104,17 @@ class GaussianModel:
         )
         self.denom = denom
         if opt_dict is not None:
+            # load_state_dict also restores the saved groups' implementation
+            # flags (fused/foreach), e.g. a default-backend checkpoint turns
+            # fused Adam off; keep the ones training_setup chose
+            impl = [(g["fused"], g["foreach"]) for g in self.optimizer.param_groups]
             self.optimizer.load_state_dict(opt_dict)
+            for g, (fused, foreach) in zip(self.optimizer.param_groups, impl):
+                g["fused"], g["foreach"] = fused, foreach
+                for p in g["params"] if fused else []:
+                    st = self.optimizer.state.get(p, {})
+                    if "step" in st:  # fused Adam keeps its step on the device
+                        st["step"] = torch.as_tensor(st["step"], dtype=torch.float32, device=p.device)
 
     @property
     def get_scaling(self):
