@@ -131,8 +131,8 @@ class OptimizationParams(ParamGroup):
         self.random_background = False
         self.min_opacity = 0.005
         # Final Gaussian count (fast backend). 0: Grendel's gradient threshold.
-        # Otherwise densification adds the top-scoring Gaussians to follow
-        # taming-3dgs's count schedule up to this budget at densify_until_iter.
+        # Otherwise densification adds the top-scoring Gaussians to follow a
+        # count schedule (budget_schedule) up to this budget at densify_until_iter.
         self.budget = 0.0
         # "linear" or "taming" (Eq. 2, concave): on Rubble at 32M, linear 27.74
         # test PSNR, taming 27.21, threshold rule 27.56 (jobs 5078276, 5078033, 5078032)
