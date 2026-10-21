@@ -8,15 +8,23 @@ Per step, on each GPU:
    tiles per tile row exactly. Pairs without tiles are dropped. The per-row
    counts of all GPUs, summed with one all-reduce, are the cost of every tile
    row in this step; the image split balances them (``--balance pairs``).
-3. Send each pair to the GPUs owning its rows: one gather and one
-   all_to_all_single (backward: one all_to_all_single and one index_add).
-4. Render each GPU's bands of rows with gsplat's warp-reduced rasterizer, and
-   compute the loss on the bands with fused SSIM.
+3. Send each pair to the GPUs owning its rows: one gather into the send
+   buffer and one all_to_all_single (backward: one all_to_all_single and one
+   scatter-add; csrc/route.cu).
+4. Sort each band's tile lists (pairs by depth, then stable 32-bit tile keys),
+   render the bands with the warp-autonomous rasterizer (csrc/raster.cu), and
+   compute L1 + SSIM on all bands with one fused kernel pair
+   (csrc/fused_ssim/band_loss.cu).
 
-Ablation flags turn single parts back into their baseline: --fast_bounds
-3sigma (gsplat's square bounds), --fast_raster_bwd lane (per-lane gradient
-atomics, as 3DGS), --fast_ssim torch (Grendel's PyTorch SSIM), --fast_adam
-foreach (PyTorch's default Adam), --balance uniform.
+Ablation flags turn single parts back into their baseline: --fast_raster
+gsplat (gsplat's warp-reduced rasterize_to_pixels), --fast_sort keys64 (one
+sort of 64-bit camera/tile/depth keys), --fast_route separate (payload cat,
+row gathers, two all-to-alls), --fast_sh_bwd pair (SH backward with a thread
+per pair), --fast_bounds 3sigma (gsplat's square bounds), --fast_raster_bwd
+lane (with --fast_raster gsplat: per-lane gradient atomics, as 3DGS),
+--fast_ssim fused (per-band fused SSIM, PyTorch L1) or torch (Grendel's
+PyTorch SSIM), --fast_adam foreach (PyTorch's default Adam), --balance
+uniform.
 """
 
 import math
@@ -51,6 +59,33 @@ class _AllToAll(torch.autograd.Function):
             group=utils.DEFAULT_GROUP,
         )
         return out, None, None
+
+
+class _RoutePairs(torch.autograd.Function):
+    """The gather of the pairs to send and the all-to-all, fused: rows of
+    [means2d, conic, rgb, opacity, depth, camera id] gathered straight into
+    the send buffer (csrc/route.cu). The backward sends back only the 9
+    payload gradients and scatters them into the pair arrays' gradients."""
+
+    @staticmethod
+    def forward(ctx, means2d, conics, colors, opac, depths, cids, send_idx, send_counts,
+                recv_counts):
+        buf = grendel_fast.gather_pairs(send_idx, means2d, conics, colors, opac, depths, cids)
+        out = buf.new_empty((sum(recv_counts), buf.shape[1]))
+        dist.all_to_all_single(out, buf, recv_counts, send_counts, group=utils.DEFAULT_GROUP)
+        ctx.save_for_backward(send_idx)
+        ctx.counts, ctx.n_pairs = (send_counts, recv_counts), means2d.shape[0]
+        return out
+
+    @staticmethod
+    def backward(ctx, g):
+        (send_idx,) = ctx.saved_tensors
+        send_counts, recv_counts = ctx.counts
+        g = g[:, :9].contiguous()
+        back = g.new_empty((sum(send_counts), 9))
+        dist.all_to_all_single(back, g, send_counts, recv_counts, group=utils.DEFAULT_GROUP)
+        grads = grendel_fast.scatter_pairs_grad(send_idx, back, ctx.n_pairs)
+        return grads + (None,) * 5
 
 
 def all_to_all(x, send_counts, recv_counts, differentiable):
@@ -123,6 +158,7 @@ def preprocess(cameras, pc, mode="train"):
         grendel_fast.sh_colors(
             pc.active_sh_degree, pkg["gids"], pkg["cids"], means, campos,
             pc._features_dc, pc._features_rest,
+            per_pair_bwd=utils.get_args().fast_sh_bwd == "pair",
         ),
         0.0,
     )
@@ -192,15 +228,19 @@ def all2all_and_render(pkg, gpuid2tasks, background):
     """Steps 3-4: route pairs to row owners and render the local bands.
     Returns a list of (camera index, first tile row, band image [3, h, W])."""
     timers = utils.get_timers()
+    args = utils.get_args()
     world_size = utils.DEFAULT_GROUP.size()
     H, W = utils.IMG_H, utils.IMG_W
-    payload = torch.cat(
-        [pkg["means2d"], pkg["conics"], pkg["colors"], pkg["opacities"][:, None]], 1
-    )
-    aux = [pkg["depths"], pkg["cids"].float()]
-    if pkg["radii"] is not None:
-        aux.append(pkg["radii"].float())
-    aux = torch.stack(aux, 1)
+    # fused gather + all-to-all (no 3-sigma radii column)
+    fused = world_size > 1 and args.fast_route == "fused" and pkg["radii"] is None
+    if not fused:
+        payload = torch.cat(
+            [pkg["means2d"], pkg["conics"], pkg["colors"], pkg["opacities"][:, None]], 1
+        )
+        aux = [pkg["depths"], pkg["cids"].float()]
+        if pkg["radii"] is not None:
+            aux.append(pkg["radii"].float())
+        aux = torch.stack(aux, 1)
 
     if world_size > 1:
         if timers is not None:
@@ -210,19 +250,28 @@ def all2all_and_render(pkg, gpuid2tasks, background):
         last = pkg["cids"] * utils.TILE_Y + pkg["rows"][:, 1] - 1
         lo = torch.searchsorted(div, first, right=True) - 1
         hi = torch.searchsorted(div, last, right=True) - 1
-        n_dest = hi - lo + 1
-        src = torch.repeat_interleave(torch.arange(len(lo), device="cuda"), n_dest)
-        start = torch.cumsum(n_dest, 0) - n_dest
-        dest = lo[src] + torch.arange(len(src), device="cuda") - start[src]
-        order = torch.argsort(dest, stable=True)
-        send_idx = src[order]
-        send_counts = torch.bincount(dest, minlength=world_size)
+        # pairs per destination rank, each rank's in pair order: the nonzeros
+        # of the [rank, pair] mask in row-major order
+        ranks = torch.arange(world_size, device="cuda")[:, None]
+        to_rank = (lo[None, :] <= ranks) & (hi[None, :] >= ranks)
+        send_counts = to_rank.sum(1)
+        send_idx = to_rank.view(-1).nonzero().squeeze(1) % len(lo)
         recv_counts = torch.empty_like(send_counts)
         dist.all_to_all_single(recv_counts, send_counts, group=utils.DEFAULT_GROUP)
         send_counts, recv_counts = send_counts.tolist(), recv_counts.tolist()
         pkg["send_counts"] = send_counts
-        payload = all_to_all(payload.index_select(0, send_idx), send_counts, recv_counts, True)
-        aux = all_to_all(aux[send_idx], send_counts, recv_counts, False)
+        if fused:
+            # rows [R, 11]: the payload's 9 columns, depth, camera id
+            payload = _RoutePairs.apply(
+                pkg["means2d"], pkg["conics"], pkg["colors"], pkg["opacities"],
+                pkg["depths"], pkg["cids"], send_idx, send_counts, recv_counts,
+            )
+            aux = payload[:, 9:]
+        else:
+            payload = all_to_all(
+                payload.index_select(0, send_idx), send_counts, recv_counts, True
+            )
+            aux = all_to_all(aux[send_idx], send_counts, recv_counts, False)
         if timers is not None:
             timers.stop("forward_all_to_all_communication")
 
@@ -241,28 +290,44 @@ def all2all_and_render(pkg, gpuid2tasks, background):
     band_h = [min(t[2] * TILE, H) - t[1] * TILE for t in tasks]
     tiles_h = max(t[2] - t[1] for t in tasks)
 
-    means2d, conics, colors, opac = torch.split(payload, [2, 3, 3, 1], dim=1)
+    warp = args.fast_raster == "warp"
+    means2d, conics, colors, opac = torch.split(payload[:, :9], [2, 3, 3, 1], dim=1)
     shift = torch.zeros_like(means2d)
     shift[:, 1] = band_y0[lcids]
-    means2d = means2d - shift
+    # the warp rasterizer shifts by band_y0 itself and takes the payload as is
+    means2d = means2d.detach() - shift if warp else means2d - shift
     opac = opac.squeeze(1)
     # The split works on TILE-row granularity; the rasterizer may use smaller
     # tiles (--raster_tile), which test fewer pixels per Gaussian-tile pair.
-    rt = utils.get_args().raster_tile
+    rt = args.raster_tile
+    assert not warp or rt == TILE, "--fast_raster warp needs --raster_tile 16"
     f = TILE // rt
     rtiles_w, rtiles_h = (W + rt - 1) // rt, tiles_h * f
     rrows = band_rows * f
     radii = aux[:, 2].int() if aux.shape[1] > 2 else None
-    _, isect_ids, flatten_ids = grendel_fast.isect_tiles_accu(
+    isect_args = (
         means2d.detach(), conics.detach(), opac.detach(), aux[:, 0].contiguous(),
-        lcids, C, rt, rtiles_w, rtiles_h, row_limits=rrows, radii=radii,
+        lcids, C, rt, rtiles_w, rtiles_h,
     )
-    offsets = isect_offset_encode(isect_ids, C, rtiles_w, rtiles_h)
+    if args.fast_sort == "presort":
+        flatten_ids, offsets = grendel_fast.isect_tiles_sorted(
+            *isect_args, row_limits=rrows, radii=radii
+        )
+    else:
+        _, isect_ids, flatten_ids = grendel_fast.isect_tiles_accu(
+            *isect_args, row_limits=rrows, radii=radii
+        )
+        offsets = isect_offset_encode(isect_ids, C, rtiles_w, rtiles_h)
     masks = (
         torch.arange(rtiles_h, device="cuda")[None, :, None] < rrows[:, None, None]
     ).expand(C, rtiles_h, rtiles_w)
     bg = None if background is None else background[None].repeat(C, 1)
-    if utils.get_args().fast_raster_bwd == "lane":
+    if warp:
+        render, _ = grendel_fast.rasterize_warp(
+            payload, band_y0, W, tiles_h * TILE, offsets, flatten_ids, backgrounds=bg,
+            masks=masks,
+        )
+    elif args.fast_raster_bwd == "lane":
         render, _ = grendel_fast.rasterize_packed(
             means2d, conics, colors, opac, W, tiles_h * TILE, rt, offsets,
             flatten_ids, backgrounds=bg, masks=masks,
@@ -273,6 +338,10 @@ def all2all_and_render(pkg, gpuid2tasks, background):
             flatten_ids, backgrounds=bg, masks=masks, packed=True,
         )
     pkg["n_isects"] = flatten_ids.numel()
+    pkg["render"], pkg["band_h"] = render, band_h
+    _maybe_dump_raster(
+        payload, band_y0, lcids, C, W, tiles_h, offsets, flatten_ids, masks, bg, render
+    )
     bands = [
         (t[0], t[1], render[i, : band_h[i]].permute(2, 0, 1)) for i, t in enumerate(tasks)
     ]
@@ -281,9 +350,43 @@ def all2all_and_render(pkg, gpuid2tasks, background):
     return bands
 
 
-def loss(bands, cameras):
+_dump_calls = 0
+
+
+def _maybe_dump_raster(payload, band_y0, lcids, C, W, tiles_h, offsets, flatten_ids,
+                       masks, bg, render):
+    """Profiling: with FAST_DUMP_DIR and FAST_DUMP_CALLS (e.g. "30,31") set,
+    save rank 0's rasterizer inputs and the render's gradient of those
+    training calls, for profiling/bench_raster.py."""
+    import os
+
+    global _dump_calls
+    out_dir = os.environ.get("FAST_DUMP_DIR")
+    if not out_dir or not render.requires_grad or utils.DEFAULT_GROUP.rank() != 0:
+        return
+    _dump_calls += 1
+    if str(_dump_calls) not in os.environ.get("FAST_DUMP_CALLS", "").split(","):
+        return
+    d = {
+        "payload": payload.detach().clone(), "band_y0": band_y0, "lcids": lcids,
+        "C": C, "W": W, "H": tiles_h * TILE, "offsets": offsets,
+        "flatten_ids": flatten_ids, "masks": masks, "bg": bg,
+        "render": render.detach().clone(),
+    }
+    path = os.path.join(out_dir, f"raster_rk0_call{_dump_calls}.pt")
+
+    def hook(g):
+        d["v_render"] = g.detach().clone()
+        torch.save(d, path)
+
+    render.register_hook(hook)
+
+
+def loss(bands, cameras, pkg=None):
     """Grendel's per-band L1 and SSIM sums over the full image's pixel count.
-    Returns the summed loss and [Ll1, ssim] per camera (0 if not local)."""
+    Returns the summed loss and [Ll1, ssim] per camera (0 if not local).
+    With --fast_ssim band (and pkg from all2all_and_render), one fused kernel
+    pair over all bands (csrc/fused_ssim/band_loss.cu)."""
     args = utils.get_args()
     timers = utils.get_timers()
     if timers is not None:
@@ -291,6 +394,21 @@ def loss(bands, cameras):
     norm = utils.get_num_pixels() * 3
     losses = [[0.0, 0.0] for _ in cameras]
     loss_sum = 0.0
+    if args.fast_ssim == "band" and pkg is not None and bands:
+        render, band_h = pkg["render"], pkg["band_h"]
+        gt = torch.empty((render.shape[0], 3) + render.shape[1:3], dtype=torch.uint8,
+                         device="cuda")
+        for i, (k, _, img) in enumerate(bands):
+            assert cameras[k].original_image.shape[1] == band_h[i]
+            gt[i, :, : band_h[i]] = cameras[k].original_image
+        heights = torch.tensor(band_h, dtype=torch.int32, device="cuda")
+        sums = grendel_fast.band_l1_ssim(render, gt, heights) / norm  # [C, (ssim, l1)]
+        loss_sum = (
+            (1.0 - args.lambda_dssim) * sums[:, 1] + args.lambda_dssim * (1.0 - sums[:, 0])
+        ).sum()
+        for i, (k, _, _) in enumerate(bands):
+            losses[k] = [sums[i, 1], sums[i, 0]]
+        bands = []
     for k, _, img in bands:
         gt = torch.clamp(cameras[k].original_image / 255.0, 0.0, 1.0)
         Ll1 = torch.abs(img - gt).sum() / norm

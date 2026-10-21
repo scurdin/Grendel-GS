@@ -169,9 +169,19 @@ class DistributionParams(ParamGroup):
         # Ablations of the fast backend, each back to its baseline:
         # 3-sigma square bounds (gsplat), per-lane gradient atomics in the
         # raster backward (3DGS), PyTorch SSIM (Grendel), foreach Adam.
+        # fast_raster gsplat: gsplat's rasterizer instead of the warp-autonomous
+        # one; needed for fast_raster_bwd and raster_tile 8. fast_sort keys64:
+        # one sort of 64-bit (camera, tile, depth) keys. fast_route separate:
+        # payload cat, row gathers and two all-to-alls. fast_sh_bwd pair: SH
+        # backward with a thread per pair. fast_ssim fused: per-band fused SSIM
+        # and PyTorch L1 instead of one L1 + SSIM kernel pair over all bands.
+        self.fast_raster = "warp"  # "warp" (csrc/raster.cu), "gsplat"
+        self.fast_sort = "presort"  # "presort" (depth, then 32-bit tile keys), "keys64"
+        self.fast_route = "fused"  # "fused" (gather into the send buffer), "separate"
+        self.fast_sh_bwd = "coalesced"  # "coalesced" (16 threads per pair), "pair"
         self.fast_bounds = "tight"  # "tight", "3sigma"
         self.fast_raster_bwd = "gsplat"  # "gsplat", "lane"
-        self.fast_ssim = "fused"  # "fused", "torch"
+        self.fast_ssim = "band"  # "band", "fused", "torch"
         self.fast_adam = "fused"  # "fused", "foreach"
         self.adjust_strategy_warmp_iterations = -1
         self.save_strategy_history = False

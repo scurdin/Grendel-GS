@@ -3,9 +3,13 @@
 1. Packed SH colours and gradients against a PyTorch version of 3DGS's.
 2. Opacity-aware tile lists: images and gradients equal gsplat's 3-sigma
    lists, and band rendering (shifted means, row limits) equals the full
-   image's rows.
+   image's rows. The warp rasterizer's images equal gsplat's. Depth-presorted
+   lists equal the 64-bit sort's.
 3. Tile lists contain every tile with a pixel at alpha >= 1/255 (brute force).
-4. Fused SSIM map and gradient against Grendel's PyTorch SSIM.
+4. Fused SSIM map and gradient against Grendel's PyTorch SSIM; the band L1 +
+   SSIM kernels against fused SSIM and L1 per band.
+5. Route gather / scatter against PyTorch indexing.
+6. Sparse Adam against PyTorch's Adam.
 """
 
 import math
@@ -79,6 +83,10 @@ for deg in range(4):
     check(f"sh deg {deg} colours", out, ref, 1e-5)
     for name, a, b in zip(["means", "dc", "rest"], g, gr):
         check(f"sh deg {deg} grad {name}", a, b, 1e-4)
+    out = grendel_fast.sh_colors(deg, gids, cids, means, campos, dc, rest, per_pair_bwd=True)
+    g1 = torch.autograd.grad((out * v).sum(), [means, dc, rest])
+    for name, a, b in zip(["means", "dc", "rest"], g1, gr):
+        check(f"sh deg {deg} grad {name}, a thread per pair", a, b, 1e-4)
 
 
 # --- 2./3. tiles ---
@@ -138,6 +146,17 @@ print(f"pairs x pixels: 16x16 tiles {256 * ours_ids[2].numel()}, 8x8 tiles {64 *
 check("image, 8x8 vs 16x16 raster tiles", img8, img_ours, 1e-5)
 check("grad means2d, 8x8 vs 16x16 raster tiles", g8[0], g_ours[0], 1e-4)
 
+# depth-presorted lists: the same order and offsets as the 64-bit sort
+for tag, kw in [("full", {}), ("3-sigma", {"radii": radii}),
+                ("row limits", {"row_limits": torch.tensor([7, th], dtype=torch.int32,
+                                                           device=dev)})]:
+    ref = grendel_fast.isect_tiles_accu(means2d, conics, opac, depths, cids, C, 16, tw, th, **kw)
+    ids_s, offs_s = grendel_fast.isect_tiles_sorted(means2d, conics, opac, depths, cids, C,
+                                                    16, tw, th, **kw)
+    check(f"presorted lists, {tag}: flatten ids", ids_s.double(), ref[2].double(), 0)
+    check(f"presorted lists, {tag}: offsets", offs_s.double(),
+          isect_offset_encode(ref[1], C, tw, th).double(), 0)
+
 tiles, rows, hist = grendel_fast.tile_rows_and_hist(means2d, conics, opac, cids, C, 16, tw, th)
 check("tiles per pair, count pass vs isect", tiles.double(), ours_ids[0].double(), 0)
 check("row histogram total", hist.sum().double()[None], tiles.sum().double()[None], 0)
@@ -179,6 +198,51 @@ for warp in (False, True):
     for name, a, b in zip(["means2d", "conics", "colors", "opacities"], g_l, g_g):
         check(f"raster_bwd {tag}: grad {name}", a, b, 1e-4)
 
+# warp rasterizer (--fast_raster warp): payload [x, y, conic, rgb, opacity],
+# unshifted means and per-camera row offsets; same image as gsplat, gradients
+# to rounding. Full images with masks and a background, then a band.
+bg = torch.rand(C, 3, device=dev)
+payload = torch.cat([x.detach() for x in (means2d, conics, colors, opac[:, None])], 1)
+payload.requires_grad_(True)
+img_w, _ = grendel_fast.rasterize_warp(payload, torch.zeros(C, device=dev), W, H, offs,
+                                       ours_ids[2], backgrounds=bg, masks=masks)
+g_w = torch.autograd.grad((img_w * v_img).sum(), payload)[0]
+img_g, _ = rasterize_to_pixels(*leaves, W, H, 16, offs, ours_ids[2], backgrounds=bg,
+                               masks=masks, packed=True)
+g_g = torch.cat([g[:, None] if g.dim() == 1 else g for g in
+                 torch.autograd.grad((img_g * v_img).sum(), leaves)], 1)
+check("warp raster: image", img_w, img_g, 0)
+# gsplat keeps 1 - T and recovers T_final = 1 - alpha in its backward, which
+# loses relative precision where T is small; this rasterizer keeps T. Fed
+# gsplat's T_final, the backward must match gsplat to rounding; with its own,
+# to a relative L2 error of 1e-4.
+from gsplat.cuda._wrapper import _make_lazy_cuda_func  # noqa: E402
+_, alpha_g, _ = _make_lazy_cuda_func("rasterize_to_pixels_fwd")(
+    *[x.detach().contiguous() for x in leaves], bg, masks, W, H, 16, offs, ours_ids[2])
+w_args = (payload.detach(), torch.zeros(C, device=dev), bg, masks, W, H, offs, ours_ids[2])
+_, T_w, last_w = grendel_fast._C.warp_raster_fwd(*w_args, True, 2)
+T_gs = torch.where(T_w == 1, T_w, 1 - alpha_g[..., 0]).contiguous()
+g_wgs = grendel_fast._C.warp_raster_bwd(*w_args, T_gs, last_w, v_img.contiguous(), True, 2)
+for name, sl in [("means2d", slice(0, 2)), ("conics", slice(2, 5)),
+                 ("colors", slice(5, 8)), ("opacities", slice(8, 9))]:
+    check(f"warp raster with gsplat's T_final: grad {name}", g_wgs[:, sl], g_g[:, sl], 1e-4)
+    rel = ((g_w[:, sl] - g_g[:, sl]).norm() / g_g[:, sl].norm()).item()
+    print(f"{'ok  ' if rel < 1e-4 else 'FAIL'} warp raster: grad {name}: rel L2 err {rel:.2e}")
+    if rel >= 1e-4:
+        failures.append(f"warp raster: grad {name}")
+nocull, _ = grendel_fast.rasterize_warp(payload, torch.zeros(C, device=dev), W, H, offs,
+                                        ours_ids[2], backgrounds=bg, masks=masks, cull=False)
+check("warp raster: culled vs not", img_w, nocull, 0)
+img_1, _ = grendel_fast.rasterize_warp(payload, torch.zeros(C, device=dev), W, H, offs,
+                                       ours_ids[2], backgrounds=bg, masks=masks, pix=1)
+g_1 = torch.autograd.grad((img_1 * v_img).sum(), payload)[0]
+check("warp raster: 1 vs 2 pixels per thread, image", img_1, img_w, 0)
+check("warp raster: 1 vs 2 pixels per thread, grads", g_1, g_w, 1e-4)
+band_w, _ = grendel_fast.rasterize_warp(
+    payload[k], torch.tensor([r0 * 16.0], device=dev), W, (r1 - r0) * 16,
+    isect_offset_encode(band_ids[1], 1, tw, r1 - r0), band_ids[2])
+check("warp raster: band rows vs full image rows", band_w[0], img_ours[1, r0 * 16:r1 * 16], 1e-5)
+
 # brute force: tiles holding a pixel centre with alpha >= 1/255, for 500 pairs
 sel = torch.randperm(len(gids), device=dev)[:500]
 py, px = torch.meshgrid(torch.arange(H, device=dev) + 0.5, torch.arange(W, device=dev) + 0.5,
@@ -211,7 +275,40 @@ g2 = torch.autograd.grad((m2 * v).sum(), a)[0]
 check("ssim map", m1, m2, 1e-4)
 check("ssim grad", g1, g2, 1e-3)
 
-# --- 5. sparse Adam: all rows = torch Adam; other rows untouched ---
+# band L1 + SSIM (--fast_ssim band): renders [C, Hr, W, 3], uint8 GT, band
+# heights; against fused SSIM and L1 on each band image
+imgs = torch.rand(2, 40, 53, 3, device=dev, requires_grad=True)
+gts = torch.randint(0, 256, (2, 3, 40, 53), dtype=torch.uint8, device=dev)
+hts = torch.tensor([40, 27], dtype=torch.int32, device=dev)
+wts = torch.tensor([[0.3, 0.7], [-0.2, 0.5]], device=dev)
+sums = grendel_fast.band_l1_ssim(imgs, gts, hts)
+g_band = torch.autograd.grad((sums * wts).sum(), imgs)[0]
+ref = []
+for i, h in enumerate(hts.tolist()):
+    a, b = imgs[i, :h].permute(2, 0, 1), gts[i, :, :h] / 255.0
+    ref.append(torch.stack([grendel_fast.ssim_map(a[None], b[None]).sum(), (a - b).abs().sum()]))
+ref = torch.stack(ref)
+g_ref = torch.autograd.grad((ref * wts).sum(), imgs)[0]
+check("band L1+SSIM: sums", sums, ref, 1e-5)
+check("band L1+SSIM: grad", g_band, g_ref, 1e-4)
+
+# --- 5. route: gather into the send buffer, scatter of its gradient ---
+P = 1000
+src = [torch.randn(P, 2, device=dev), torch.randn(P, 3, device=dev),
+       torch.randn(P, 3, device=dev), torch.rand(P, device=dev)]
+src = [x.requires_grad_(True) for x in src]
+dep, cam = torch.rand(P, device=dev), torch.randint(0, 5, (P,), device=dev)
+idx = torch.randint(0, P, (1500,), device=dev)
+buf = grendel_fast.gather_pairs(idx, *[x.detach() for x in src], dep, cam)
+full = torch.cat([src[0], src[1], src[2], src[3][:, None]], 1)
+check("route: gather", buf, torch.cat([full, dep[:, None], cam[:, None].float()], 1)[idx].detach(), 0)
+g = torch.randn(1500, 9, device=dev)
+for name, a, b in zip(["means2d", "conics", "colors", "opacities"],
+                      grendel_fast.scatter_pairs_grad(idx, g, P),
+                      torch.autograd.grad((full[idx] * g).sum(), src)):
+    check(f"route: scatter grad {name}", a, b, 1e-5)
+
+# --- 6. sparse Adam: all rows = torch Adam; other rows untouched ---
 p1 = torch.randn(1000, 3, 16, device=dev, requires_grad=True)
 p2 = p1.detach().clone().requires_grad_(True)
 opt = torch.optim.Adam([p1], lr=0.01, betas=(0.8, 0.95), eps=1e-15)

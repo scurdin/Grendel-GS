@@ -90,7 +90,95 @@ __global__ void sh_fwd_kernel(int64_t P, int deg,
     colors[3 * p + 2] = b + 0.5f;
 }
 
+// 16 lanes per pair, lane k for coefficient k: the 48 gradient atomics of a
+// pair go to 192 contiguous bytes in 3 instructions (a thread per pair, as
+// before, hit a separate sector with each of its 48). The view-direction term
+// needs every coefficient's dot product with v_colors, gathered by shuffles.
 __global__ void sh_bwd_kernel(int64_t P, int deg,
+                              const int64_t *__restrict__ gids,
+                              const int64_t *__restrict__ cids,
+                              const float *__restrict__ means,
+                              const float *__restrict__ campos,
+                              const float *__restrict__ dc,
+                              const float *__restrict__ rest,
+                              const float *__restrict__ v_colors,
+                              float *__restrict__ v_dc, float *__restrict__ v_rest,
+                              float *__restrict__ v_means) {
+    const int64_t p = (blockIdx.x * (int64_t)blockDim.x + threadIdx.x) >> 4;
+    const int k = threadIdx.x & 15;
+    const unsigned group = 0xffffu << (threadIdx.x & 16);
+    if (p >= P)
+        return;
+    const float vr = v_colors[3 * p], vg = v_colors[3 * p + 1], vb = v_colors[3 * p + 2];
+    if (vr == 0.f && vg == 0.f && vb == 0.f) // the same for all 16 lanes
+        return;
+    const int64_t g = gids[p], c = cids[p];
+    const float ox = means[3 * g] - campos[3 * c];
+    const float oy = means[3 * g + 1] - campos[3 * c + 1];
+    const float oz = means[3 * g + 2] - campos[3 * c + 2];
+    const float inv = rsqrtf(ox * ox + oy * oy + oz * oz);
+    const float x = ox * inv, y = oy * inv, z = oz * inv;
+    float B[16];
+    sh_basis(deg, x, y, z, B);
+    const int K = (deg + 1) * (deg + 1);
+    float s = 0.f;
+    if (k < K) {
+        float Bk = B[0];
+#pragma unroll
+        for (int q = 1; q < 16; ++q)
+            if (q == k)
+                Bk = B[q];
+        float *t = k == 0 ? v_dc + 3 * g : v_rest + (g * N_REST + k - 1) * 3;
+        atomicAdd(t, Bk * vr);
+        atomicAdd(t + 1, Bk * vg);
+        atomicAdd(t + 2, Bk * vb);
+        const float *cf = coeff(dc, rest, g, k);
+        s = cf[0] * vr + cf[1] * vg + cf[2] * vb;
+    }
+    if (deg < 1)
+        return;
+    // d colour / d dir, contracted with v_colors: S[q] = dot(coefficient q, v)
+    float S[16];
+#pragma unroll
+    for (int q = 1; q < 16; ++q)
+        S[q] = __shfl_sync(group, s, q, 16);
+    if (k != 0)
+        return;
+    float gx = -SH_C1 * S[3], gy = -SH_C1 * S[1], gz = SH_C1 * S[2];
+    if (deg > 1) {
+        gx += SH_C2[0] * y * S[4] + SH_C2[2] * 2.f * -x * S[6] + SH_C2[3] * z * S[7] +
+              SH_C2[4] * 2.f * x * S[8];
+        gy += SH_C2[0] * x * S[4] + SH_C2[1] * z * S[5] + SH_C2[2] * 2.f * -y * S[6] +
+              SH_C2[4] * 2.f * -y * S[8];
+        gz += SH_C2[1] * y * S[5] + SH_C2[2] * 2.f * 2.f * z * S[6] + SH_C2[3] * x * S[7];
+        if (deg > 2) {
+            const float xx = x * x, yy = y * y, zz = z * z;
+            const float xy = x * y, yz = y * z, xz = x * z;
+            gx += SH_C3[0] * S[9] * 3.f * 2.f * xy + SH_C3[1] * S[10] * yz +
+                  SH_C3[2] * S[11] * -2.f * xy + SH_C3[3] * S[12] * -3.f * 2.f * xz +
+                  SH_C3[4] * S[13] * (-3.f * xx + 4.f * zz - yy) +
+                  SH_C3[5] * S[14] * 2.f * xz + SH_C3[6] * S[15] * 3.f * (xx - yy);
+            gy += SH_C3[0] * S[9] * 3.f * (xx - yy) + SH_C3[1] * S[10] * xz +
+                  SH_C3[2] * S[11] * (-3.f * yy + 4.f * zz - xx) +
+                  SH_C3[3] * S[12] * -3.f * 2.f * yz + SH_C3[4] * S[13] * -2.f * xy +
+                  SH_C3[5] * S[14] * -2.f * yz + SH_C3[6] * S[15] * -3.f * 2.f * xy;
+            gz += SH_C3[1] * S[10] * xy + SH_C3[2] * S[11] * 4.f * 2.f * yz +
+                  SH_C3[3] * S[12] * 3.f * (2.f * zz - xx - yy) +
+                  SH_C3[4] * S[13] * 4.f * 2.f * xz + SH_C3[5] * S[14] * (xx - yy);
+        }
+    }
+    // through the normalisation dir = o / |o|
+    const float sq = ox * ox + oy * oy + oz * oz;
+    const float inv32 = inv * inv * inv;
+    const float od = ox * gx + oy * gy + oz * gz;
+    atomicAdd(v_means + 3 * g, (sq * gx - ox * od) * inv32);
+    atomicAdd(v_means + 3 * g + 1, (sq * gy - oy * od) * inv32);
+    atomicAdd(v_means + 3 * g + 2, (sq * gz - oz * od) * inv32);
+}
+
+// Ablation (--fast_sh_bwd pair): a thread per pair, every atomic in its own
+// sector.
+__global__ void sh_bwd_pair_kernel(int64_t P, int deg,
                               const int64_t *__restrict__ gids,
                               const int64_t *__restrict__ cids,
                               const float *__restrict__ means,
@@ -196,15 +284,23 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
 sh_packed_bwd(int64_t deg, const torch::Tensor &gids, const torch::Tensor &cids,
               const torch::Tensor &means, const torch::Tensor &campos,
               const torch::Tensor &dc, const torch::Tensor &rest,
-              const torch::Tensor &v_colors) {
+              const torch::Tensor &v_colors, bool per_pair) {
     CHECK_INPUT(v_colors);
     const at::cuda::OptionalCUDAGuard guard(device_of(means));
     int64_t P = gids.size(0);
     auto v_dc = torch::zeros_like(dc);
     auto v_rest = torch::zeros_like(rest);
     auto v_means = torch::zeros_like(means);
-    if (P)
-        sh_bwd_kernel<<<(P + N_THREADS - 1) / N_THREADS, N_THREADS, 0,
+    if (P && per_pair)
+        sh_bwd_pair_kernel<<<(P + N_THREADS - 1) / N_THREADS, N_THREADS, 0,
+                             at::cuda::getCurrentCUDAStream()>>>(
+            P, deg, gids.data_ptr<int64_t>(), cids.data_ptr<int64_t>(),
+            means.data_ptr<float>(), campos.data_ptr<float>(),
+            dc.data_ptr<float>(), rest.data_ptr<float>(),
+            v_colors.data_ptr<float>(), v_dc.data_ptr<float>(),
+            v_rest.data_ptr<float>(), v_means.data_ptr<float>());
+    else if (P)
+        sh_bwd_kernel<<<(16 * P + N_THREADS - 1) / N_THREADS, N_THREADS, 0,
                         at::cuda::getCurrentCUDAStream()>>>(
             P, deg, gids.data_ptr<int64_t>(), cids.data_ptr<int64_t>(),
             means.data_ptr<float>(), campos.data_ptr<float>(),

@@ -28,7 +28,12 @@
 #   F1  + warp-reduced backward (gsplat). F1 against gsplat: the pipeline on
 #       top of gsplat's rasterizer.
 #   F2  + opacity-aware tile lists   F3 + fused SSIM   F4 + fused Adam
-#   F5  + pair-count split = the full fast backend
+#   F5  + pair-count split = the fast backend as of job 5112905
+#   F6  + coalesced SH backward (16 threads per pair)
+#   F7  + warp-autonomous rasterizer (csrc/raster.cu)
+#   F8  + depth-presorted tile lists (32-bit tile keys)
+#   F9  + fused pair routing (gather into the send buffer, one all-to-all)
+#   F10 + one L1 + SSIM kernel pair over all bands = the full fast backend
 # Leave one out of F5: Lbwd, Lbounds, Lssim, Ladam (Lbalance = F4).
 #
 # Run a subset with `sbatch --export=ALL,PHASES="F0 F5" ablate_fast.sbatch`.
@@ -41,7 +46,7 @@ export CKPT=/capstor/scratch/cscs/scurdin/output/grendel_rubble_paper_exp7_1n/ch
 export START=150001
 export OUT=/capstor/scratch/cscs/scurdin/output/ablate_fast_$SLURM_JOB_ID
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-export PHASES=${PHASES:-default gsplat F0 F1 F2 F3 F4 F5 Lbwd Lbounds Lssim Ladam}
+export PHASES=${PHASES:-default gsplat F0 F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 Lbwd Lbounds Lssim Ladam}
 export STEPS=200 CAMS=600
 mkdir -p $OUT
 test -f $CKPT/chkpnt_ws=4_rk=0.pth
@@ -59,9 +64,17 @@ srun -u bash <<'EOF'
     nvidia-smi --query-gpu=timestamp,index,memory.used --format=csv,noheader,nounits \
         -l 5 > $OUT/gpu_mem.csv &
     SMI=$!
-    BASE="--backend fast --log_render_work --fast_raster_bwd lane --fast_bounds 3sigma
-        --fast_ssim torch --fast_adam foreach --balance uniform"
+    BASE="--backend fast --log_render_work --fast_raster gsplat --fast_sh_bwd pair
+        --fast_sort keys64 --fast_route separate --fast_raster_bwd lane
+        --fast_bounds 3sigma --fast_ssim torch --fast_adam foreach --balance uniform"
     FULL="--backend fast --log_render_work"
+    # F9 .. F5 by removing one more part each; the leave-one-out runs start
+    # from F5
+    F9="$FULL --fast_ssim fused"
+    F8="$F9 --fast_route separate"
+    F7="$F8 --fast_sort keys64"
+    F6="$F7 --fast_raster gsplat"
+    F5="$F6 --fast_sh_bwd pair"
     for RUN in $PHASES; do
         case $RUN in
             default) ARGS="--backend default" ;;
@@ -72,11 +85,16 @@ srun -u bash <<'EOF'
             F3) ARGS="$BASE --fast_raster_bwd gsplat --fast_bounds tight --fast_ssim fused" ;;
             F4) ARGS="$BASE --fast_raster_bwd gsplat --fast_bounds tight --fast_ssim fused
                 --fast_adam fused" ;;
-            F5) ARGS="$FULL" ;;
-            Lbwd) ARGS="$FULL --fast_raster_bwd lane" ;;
-            Lbounds) ARGS="$FULL --fast_bounds 3sigma" ;;
-            Lssim) ARGS="$FULL --fast_ssim torch" ;;
-            Ladam) ARGS="$FULL --fast_adam foreach" ;;
+            F5) ARGS="$F5" ;;
+            F6) ARGS="$F6" ;;
+            F7) ARGS="$F7" ;;
+            F8) ARGS="$F8" ;;
+            F9) ARGS="$F9" ;;
+            F10) ARGS="$FULL" ;;
+            Lbwd) ARGS="$F5 --fast_raster_bwd lane" ;;
+            Lbounds) ARGS="$F5 --fast_bounds 3sigma" ;;
+            Lssim) ARGS="$F5 --fast_ssim torch" ;;
+            Ladam) ARGS="$F5 --fast_adam foreach" ;;
             *) echo "unknown run $RUN"; continue ;;
         esac
         echo "=== $RUN $(date): $ARGS"

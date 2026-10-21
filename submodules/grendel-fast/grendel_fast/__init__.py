@@ -31,10 +31,23 @@ def isect_tiles_accu(
     )
 
 
+def isect_tiles_sorted(
+    means2d, conics, opacities, depths, camera_ids, C, tile_size, tile_w, tile_h,
+    row_limits=None, radii=None,
+):
+    """isect_tiles_accu's sorted lists via a depth sort of the pairs and a
+    32-bit tile sort: (flatten_ids, offsets [C, tile_h, tile_w])."""
+    return _C.isect_tiles_sorted(
+        means2d.contiguous(), conics.contiguous(), opacities.contiguous(),
+        depths.contiguous(), camera_ids.contiguous(), _opt(row_limits), _opt(radii),
+        C, tile_size, tile_w, tile_h,
+    )
+
+
 class _SHPacked(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, deg, gids, cids, means, campos, dc, rest):
-        ctx.deg = deg
+    def forward(ctx, deg, gids, cids, means, campos, dc, rest, per_pair):
+        ctx.deg, ctx.per_pair = deg, per_pair
         ctx.save_for_backward(gids, cids, means, campos, dc, rest)
         return _C.sh_packed_fwd(deg, gids, cids, means, campos, dc, rest)
 
@@ -42,17 +55,20 @@ class _SHPacked(torch.autograd.Function):
     def backward(ctx, v_colors):
         gids, cids, means, campos, dc, rest = ctx.saved_tensors
         v_dc, v_rest, v_means = _C.sh_packed_bwd(
-            ctx.deg, gids, cids, means, campos, dc, rest, v_colors.contiguous()
+            ctx.deg, gids, cids, means, campos, dc, rest, v_colors.contiguous(),
+            ctx.per_pair,
         )
-        return None, None, None, v_means, None, v_dc, v_rest
+        return None, None, None, v_means, None, v_dc, v_rest, None
 
 
 def sh_colors(deg: int, gids: Tensor, cids: Tensor, means: Tensor, campos: Tensor,
-              dc: Tensor, rest: Tensor) -> Tensor:
-    """SH colour + 0.5 of Gaussian gids[p] seen from campos[cids[p]], [P, 3]."""
+              dc: Tensor, rest: Tensor, per_pair_bwd: bool = False) -> Tensor:
+    """SH colour + 0.5 of Gaussian gids[p] seen from campos[cids[p]], [P, 3].
+    The backward runs 16 threads per pair (coalesced atomics), or one with
+    per_pair_bwd (the ablation baseline)."""
     return _SHPacked.apply(
         deg, gids.contiguous(), cids.contiguous(), means.contiguous(),
-        campos.contiguous(), dc.contiguous(), rest.contiguous(),
+        campos.contiguous(), dc.contiguous(), rest.contiguous(), per_pair_bwd,
     )
 
 
@@ -100,6 +116,56 @@ def rasterize_packed(means2d, conics, colors, opacities, width, height, tile_siz
     )
 
 
+class _RasterWarp(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, payload, y0s, backgrounds, masks, width, height, offsets,
+                flatten_ids, cull, pix):
+        rgb, T, last = _C.warp_raster_fwd(payload, y0s, backgrounds, masks, width, height,
+                                          offsets, flatten_ids, cull, pix)
+        ctx.save_for_backward(payload, y0s, backgrounds, masks, offsets, flatten_ids, T,
+                              last)
+        ctx.dims = (width, height, cull, pix)
+        ctx.mark_non_differentiable(T)
+        return rgb, T
+
+    @staticmethod
+    def backward(ctx, v_rgb, v_T):
+        payload, y0s, backgrounds, masks, offsets, flatten_ids, T, last = ctx.saved_tensors
+        width, height, cull, pix = ctx.dims
+        v_payload = _C.warp_raster_bwd(payload, y0s, backgrounds, masks, width, height,
+                                       offsets, flatten_ids, T, last, v_rgb.contiguous(),
+                                       cull, pix)
+        return (v_payload,) + (None,) * 9
+
+
+def rasterize_warp(payload, y0s, width, height, offsets, flatten_ids, backgrounds=None,
+                   masks=None, cull=True, pix=2):
+    """Warp-autonomous rasterizer (csrc/raster.cu) on 16x16 tile lists.
+    payload [P, >= 9] = means2d (2), conic (3), rgb (3), opacity per pair (other
+    columns are ignored and get zero gradients), means in
+    image coordinates; row i of camera c's band is image row i + y0s[c].
+    Returns rgb [C, H, W, 3] and the final transmittance [C, H, W]; gradients
+    flow to payload only. pix: pixels per thread (1 or 2)."""
+    return _RasterWarp.apply(
+        payload.contiguous(), y0s.contiguous().float(), _opt(backgrounds), _opt(masks),
+        width, height, offsets.contiguous(), flatten_ids.contiguous(), cull, pix,
+    )
+
+
+def gather_pairs(idx, means2d, conics, colors, opacities, depths, camera_ids):
+    """Rows idx of [means2d, conic, rgb, opacity, depth, camera id] as one
+    [len(idx), 11] float buffer (csrc/route.cu). No autograd."""
+    return _C.gather_pairs(idx.contiguous(), means2d.contiguous(), conics.contiguous(),
+                           colors.contiguous(), opacities.contiguous(),
+                           depths.contiguous(), camera_ids.contiguous())
+
+
+def scatter_pairs_grad(idx, grad, n_pairs):
+    """Backward of gather_pairs' first 9 columns: grad [len(idx), 9] added
+    into (means2d, conic, rgb, opacity) gradients of n_pairs rows."""
+    return _C.scatter_pairs_grad(idx.contiguous(), grad.contiguous(), n_pairs)
+
+
 _C1, _C2 = 0.01**2, 0.03**2
 
 
@@ -125,6 +191,30 @@ class _SSIMMap(torch.autograd.Function):
 def ssim_map(img1: Tensor, img2: Tensor) -> Tensor:
     """Per-pixel SSIM, 11x11 Gaussian window, zero padding; [B, 3, H, W]."""
     return _SSIMMap.apply(img1.contiguous(), img2.detach().contiguous())
+
+
+class _BandL1SSIM(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, img, gt, heights):
+        sums, dm0, dm1, dm2 = _ssim.band_l1_ssim(_C1, _C2, img, gt, heights)
+        ctx.save_for_backward(img, gt, heights, dm0, dm1, dm2)
+        return sums
+
+    @staticmethod
+    def backward(ctx, v_sums):
+        img, gt, heights, dm0, dm1, dm2 = ctx.saved_tensors
+        v_img = _ssim.band_l1_ssim_backward(_C1, _C2, img, gt, heights, dm0, dm1, dm2,
+                                           v_sums.contiguous())
+        return v_img, None, None
+
+
+def band_l1_ssim(img: Tensor, gt: Tensor, heights: Tensor) -> Tensor:
+    """Per band, the sums of the SSIM map (11x11 Gaussian window, zero padding
+    at band borders) and of |img - gt|, [C, 2], over the first heights[c]
+    rows of img [C, Hr, W, 3] (the rasterizer's layout) against uint8 gt
+    [C, 3, Hr, W] / 255 (csrc/fused_ssim/band_loss.cu)."""
+    return _BandL1SSIM.apply(img.contiguous(), gt.contiguous(),
+                             heights.to(torch.int32).contiguous())
 
 
 def sparse_adam_step(param, grad, exp_avg, exp_avg_sq, rows, lr, beta1, beta2, eps, step):

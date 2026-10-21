@@ -237,7 +237,7 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
             ]
 
         if args.backend == "fast":
-            loss_sum, batched_losses = fast.loss(bands, batched_cameras)
+            loss_sum, batched_losses = fast.loss(bands, batched_cameras, fast_pkg)
         else:
             loss_sum, batched_losses = batched_loss_computation(
                 batched_image,
