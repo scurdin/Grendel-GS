@@ -889,6 +889,22 @@ ncu (`--set full`, first dump; jobs 5113442, 5113620):
 - Left per step (F10, rank 0 timers): backward 50, forward render 20,
   preprocess 9, loss 8, optimizer 7, load cameras 6, all-to-all 6 ms.
 
+Leave one out of F10 (job 5174777, same setup; `Lraster` = F10 with
+`--fast_raster gsplat`):
+
+| Run | ms/step | Slowdown | backward | fwd render | rest | pairs sent / isects per step |
+|---|---|---|---|---|---|---|
+| F10 | 105.4 | | 49.9 | 20.1 | 35.5 | 47.5M / 338M |
+| Lraster | 164.8 | 1.56x | 99.2 | 30.8 | 35.9 | 47.5M / 338M |
+
+- The warp rasterizer alone is worth 1.56x per step in the final pipeline,
+  without the coalesced SH backward that F7's 1.51x includes. Backward 1.99x,
+  forward render 1.53x; the other stages (preprocess, loss, optimizer, load
+  cameras, all-to-all) and the work counts are unchanged.
+- Kernel 2.3x (`bench_raster`) against 1.56x per step: the ~35 ms outside the
+  rasterizer stay.
+- F10 reproduces job 5113619 (105.4 ms).
+
 ### Full training and quality
 
 Rubble, EXP 7 arguments, `--budget 32e6` linear, 1 node, 200k images
