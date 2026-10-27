@@ -35,6 +35,7 @@
 #   F9  + fused pair routing (gather into the send buffer, one all-to-all)
 #   F10 + one L1 + SSIM kernel pair over all bands = the full fast backend
 # Leave one out of F5: Lbwd, Lbounds, Lssim, Ladam (Lbalance = F4).
+# Leave one out of F10: Lraster (gsplat's rasterizer instead of the warp one).
 #
 # Run a subset with `sbatch --export=ALL,PHASES="F0 F5" ablate_fast.sbatch`.
 # Expected: ~1.5 min per run to load, 1-4 min per 200 steps; ~45 min in all.
@@ -95,6 +96,7 @@ srun -u bash <<'EOF'
             Lbounds) ARGS="$F5 --fast_bounds 3sigma" ;;
             Lssim) ARGS="$F5 --fast_ssim torch" ;;
             Ladam) ARGS="$F5 --fast_adam foreach" ;;
+            Lraster) ARGS="$FULL --fast_raster gsplat" ;;
             *) echo "unknown run $RUN"; continue ;;
         esac
         echo "=== $RUN $(date): $ARGS"
