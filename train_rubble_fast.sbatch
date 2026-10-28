@@ -22,6 +22,7 @@
 #   SRC             checkout to run (default ~/Grendel-GS), e.g. a git worktree
 #                   of a commit, so later edits don't reach a queued job
 #   EXTRA_ARGS      more train.py arguments
+#   NAME            suffix of the output directory (several runs in one job)
 # e.g. `sbatch --export=ALL,MODE=budget,BUDGET=32000000 train_rubble_fast.sbatch`
 
 set -euxo pipefail
@@ -35,6 +36,7 @@ export SRC=${SRC:-$HOME/Grendel-GS} EXTRA_ARGS=${EXTRA_ARGS:-}
 git -C $SRC log -1 --format="commit %h %s" || true
 TAG=$MODE; [ $MODE = budget ] && TAG=budget$((BUDGET / 1000000))M_$SCHEDULE
 [ $ITERS != 200000 ] && TAG=${TAG}_$((ITERS / 1000))k
+[ -n "${NAME:-}" ] && TAG=${TAG}_$NAME
 export OUT=/capstor/scratch/cscs/scurdin/output/rubble_fast_${TAG}_$SLURM_JOB_ID
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 [ $MODE = budget ] && export EXTRA="--budget $BUDGET --budget_schedule $SCHEDULE" || export EXTRA=""
