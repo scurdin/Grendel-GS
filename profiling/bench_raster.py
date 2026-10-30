@@ -65,7 +65,7 @@ def bench(path):
           f"{ids.numel() / 1e6:.1f}M isects")
 
     # gsplat on shifted means, as the fast backend's gsplat path
-    m2, con, col, op = torch.split(payload, [2, 3, 3, 1], 1)
+    m2, con, col, op = torch.split(payload[:, :9], [2, 3, 3, 1], 1)
     shift = torch.zeros_like(m2)
     shift[:, 1] = y0[lcids]
     m2 = (m2 - shift).contiguous()
