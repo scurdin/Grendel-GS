@@ -12,7 +12,8 @@ setup(
         CUDAExtension(
             "grendel_fast._C",
             ["csrc/ext.cpp", "csrc/tiles.cu", "csrc/sh.cu", "csrc/adam.cu",
-             "csrc/raster_bwd.cu", "csrc/raster.cu", "csrc/route.cu"],
+             "csrc/raster_bwd.cu", "csrc/raster.cu", "csrc/raster_yang.cu",
+             "csrc/route.cu"],
             extra_compile_args={"cxx": ["-O3"], "nvcc": nvcc},
         ),
         CUDAExtension(

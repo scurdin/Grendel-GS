@@ -243,6 +243,22 @@ band_w, _ = grendel_fast.rasterize_warp(
     isect_offset_encode(band_ids[1], 1, tw, r1 - r0), band_ids[2])
 check("warp raster: band rows vs full image rows", band_w[0], img_ours[1, r0 * 16:r1 * 16], 1e-5)
 
+# Yang et al. rasterizer (--fast_raster yang): same image as the warp
+# rasterizer, gradients to rounding, for each cull, reduction and batch size
+for ell, pair, b in [(False, False, 192), (False, False, 32), (False, False, 256),
+                     (True, False, 192), (False, True, 192), (True, True, 64)]:
+    tag = f"yang ell={ell} pair={pair} batch={b}"
+    img_y, _ = grendel_fast.rasterize_yang(payload, torch.zeros(C, device=dev), W, H, offs,
+                                           ours_ids[2], backgrounds=bg, masks=masks,
+                                           batch=b, ellipse=ell, pair=pair)
+    g_y = torch.autograd.grad((img_y * v_img).sum(), payload)[0]
+    check(f"{tag}: image", img_y, img_w, 0)
+    check(f"{tag}: grads", g_y, g_w, 1e-4)
+band_y, _ = grendel_fast.rasterize_yang(
+    payload[k], torch.tensor([r0 * 16.0], device=dev), W, (r1 - r0) * 16,
+    isect_offset_encode(band_ids[1], 1, tw, r1 - r0), band_ids[2])
+check("yang raster: band rows vs warp raster", band_y, band_w, 0)
+
 # brute force: tiles holding a pixel centre with alpha >= 1/255, for 500 pairs
 sel = torch.randperm(len(gids), device=dev)[:500]
 py, px = torch.meshgrid(torch.arange(H, device=dev) + 0.5, torch.arange(W, device=dev) + 0.5,

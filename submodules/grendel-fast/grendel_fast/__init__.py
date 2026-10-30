@@ -152,6 +152,43 @@ def rasterize_warp(payload, y0s, width, height, offsets, flatten_ids, background
     )
 
 
+class _RasterYang(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, payload, y0s, backgrounds, masks, width, height, offsets,
+                flatten_ids, batch, ellipse, pair):
+        packed = _C.yang_pack(payload)
+        rgb, T, last = _C.yang_raster_fwd(packed, y0s, backgrounds, masks, width, height,
+                                          offsets, flatten_ids, ellipse, batch)
+        ctx.save_for_backward(packed, y0s, backgrounds, masks, offsets, flatten_ids, T,
+                              last)
+        ctx.dims = (payload.shape[1], width, height, batch, ellipse, pair)
+        ctx.mark_non_differentiable(T)
+        return rgb, T
+
+    @staticmethod
+    def backward(ctx, v_rgb, v_T):
+        packed, y0s, backgrounds, masks, offsets, flatten_ids, T, last = ctx.saved_tensors
+        ld, width, height, batch, ellipse, pair = ctx.dims
+        v_payload = _C.yang_raster_bwd(packed, ld, y0s, backgrounds, masks, width, height,
+                                       offsets, flatten_ids, T, last, v_rgb.contiguous(),
+                                       ellipse, pair, batch)
+        return (v_payload,) + (None,) * 10
+
+
+def rasterize_yang(payload, y0s, width, height, offsets, flatten_ids, backgrounds=None,
+                   masks=None, batch=192, ellipse=False, pair=False):
+    """Block-batched rasterizer with warp-level bbox culling after Yang et al.
+    2026 (csrc/raster_yang.cu); same inputs and outputs as rasterize_warp.
+    batch: entries per shared-memory batch (multiple of 32, <= 256).
+    ellipse: cull with raster.cu's ellipse test instead of the bbox.
+    pair: backward with raster.cu's two-Gaussian reduce-scatter instead of
+    gsplat's per-value warp sums."""
+    return _RasterYang.apply(
+        payload.contiguous(), y0s.contiguous().float(), _opt(backgrounds), _opt(masks),
+        width, height, offsets.contiguous(), flatten_ids.contiguous(), batch, ellipse, pair,
+    )
+
+
 def gather_pairs(idx, means2d, conics, colors, opacities, depths, camera_ids):
     """Rows idx of [means2d, conic, rgb, opacity, depth, camera id] as one
     [len(idx), 11] float buffer (csrc/route.cu). No autograd."""

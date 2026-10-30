@@ -14,12 +14,16 @@
 #   dump   4 GPUs, bsz 16, Rubble 31.9M (EXP 7 1-node checkpoint at 150k
 #          images), 40 steps; saves rank 0's rasterizer inputs and render
 #          gradient of training calls 30 and 31 to $DUMP (~1-2 GB each)
+#   truckdump  T&T Truck, 4 GPUs, bsz 4, --budget 1.5e6, 30k images (as
+#          e2e_raster_truck.sbatch); saves rank 0's inputs of training calls
+#          7400 and 7401 (of 7500) to $DUMP_TRUCK
 #   build  rebuild submodules/grendel-fast
-#   bench  profiling/bench_raster.py on the dumps: images and gradients of
-#          each kernel against gsplat's, and kernel times (with MINB="4 5"
-#          also the warp backward capped at 4 and 5 blocks per SM)
-#   ncu    ncu --set full on the warp rasterizer's culled forward and backward
-#          (2 pixels per thread: launches 53-54 of bench_raster.py), first dump
+#   bench  profiling/bench_raster.py on the dumps (Rubble, and Truck if
+#          dumped): images and gradients of each kernel against gsplat's, and
+#          kernel times (with MINB="4 5" also the warp backward capped at 4 and
+#          5 blocks per SM)
+#   ncu    ncu --set full on the forward and backward of warp1, warp2, yang,
+#          yang pair, yang ell pair (bench_raster.py untimed), first Rubble dump
 # e.g. `sbatch --export=ALL,PHASES="build bench" bench_raster.sbatch`
 
 set -euxo pipefail
@@ -28,10 +32,12 @@ export DATA=/capstor/scratch/cscs/scurdin/data/rubble/rubble-colmap
 export CKPT=/capstor/scratch/cscs/scurdin/output/grendel_rubble_paper_exp7_1n/checkpoints/149985
 export START=150001
 export DUMP=/capstor/scratch/cscs/scurdin/output/raster_dump
+export DUMP_TRUCK=/capstor/scratch/cscs/scurdin/output/raster_dump_truck
+export TRUCK=/capstor/scratch/cscs/scurdin/data/tandt/truck
 export OUT=/capstor/scratch/cscs/scurdin/output/bench_raster_$SLURM_JOB_ID
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export PHASES=${PHASES:-bench}
-mkdir -p $OUT $DUMP
+mkdir -p $OUT $DUMP $DUMP_TRUCK
 
 srun -u bash <<'EOF'
     set -uxo pipefail
@@ -51,6 +57,17 @@ srun -u bash <<'EOF'
         rm -rf $OUT/dump/point_cloud
         ls -la $DUMP
     fi
+    if [[ " $PHASES " == *" truckdump "* ]]; then
+        echo "=== truckdump $(date)"
+        FAST_DUMP_DIR=$DUMP_TRUCK FAST_DUMP_CALLS=7400,7401 \
+        python -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=4 \
+            train.py -s $TRUCK --backend fast --budget 1500000 --bsz 4 --iterations 30000 \
+            --eval --log_interval 250 --test_iterations 999999999 \
+            --model_path $OUT/truckdump < /dev/null
+        echo "truckdump_exit $?"
+        rm -rf $OUT/truckdump/point_cloud
+        ls -la $DUMP_TRUCK
+    fi
     if [[ " $PHASES " == *" build "* ]]; then
         echo "=== build $(date)"
         export TORCH_CUDA_ARCH_LIST=9.0 MAX_JOBS=64
@@ -62,7 +79,8 @@ srun -u bash <<'EOF'
     fi
     if [[ " $PHASES " == *" bench "* ]]; then
         echo "=== bench $(date)"
-        CUDA_VISIBLE_DEVICES=0 python profiling/bench_raster.py $DUMP/raster_rk0_call*.pt < /dev/null
+        CUDA_VISIBLE_DEVICES=0 python profiling/bench_raster.py $DUMP/raster_rk0_call*.pt \
+            $(ls $DUMP_TRUCK/raster_rk0_call*.pt 2>/dev/null) < /dev/null
         echo "bench_exit $?"
         for M in ${MINB:-}; do
             echo "=== bench, backward capped at $M blocks per SM"
@@ -73,8 +91,9 @@ srun -u bash <<'EOF'
     if [[ " $PHASES " == *" ncu "* ]]; then
         echo "=== ncu $(date)"
         TORCH_LIB=$(python -c "import os, torch; print(os.path.join(os.path.dirname(torch.__file__), 'lib'))")
+        BENCH_ONLY="warp1,warp2,yang,yang pair,yang ell pair" BENCH_NOTIME=1 \
         CUDA_VISIBLE_DEVICES=0 ncu --set full --import-source yes \
-            -k regex:'raster_(fwd|bwd)_kernel' --launch-skip 52 --launch-count 2 \
+            -k regex:'(raster|yang)_(fwd|bwd)_kernel' \
             -f -o $OUT/raster_ncu env LD_LIBRARY_PATH=$TORCH_LIB:$LD_LIBRARY_PATH \
             python profiling/bench_raster.py $DUMP/raster_rk0_call30.pt < /dev/null > $OUT/ncu.log 2>&1
         echo "ncu_exit $?"

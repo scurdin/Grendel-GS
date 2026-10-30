@@ -17,7 +17,9 @@ Per step, on each GPU:
    (csrc/fused_ssim/band_loss.cu).
 
 Ablation flags turn single parts back into their baseline: --fast_raster
-gsplat (gsplat's warp-reduced rasterize_to_pixels), --fast_sort keys64 (one
+gsplat (gsplat's warp-reduced rasterize_to_pixels) or yang (Yang et al.
+2026's block-batched rasterizer with warp-level bbox culling, options
+--yang_batch, --yang_cull, --yang_reduce), --fast_sort keys64 (one
 sort of 64-bit camera/tile/depth keys), --fast_route separate (payload cat,
 row gathers, two all-to-alls), --fast_sh_bwd pair (SH backward with a thread
 per pair), --fast_bounds 3sigma (gsplat's square bounds), --fast_raster_bwd
@@ -290,17 +292,18 @@ def all2all_and_render(pkg, gpuid2tasks, background):
     band_h = [min(t[2] * TILE, H) - t[1] * TILE for t in tasks]
     tiles_h = max(t[2] - t[1] for t in tasks)
 
-    warp = args.fast_raster == "warp"
+    warp = args.fast_raster in ("warp", "yang")
     means2d, conics, colors, opac = torch.split(payload[:, :9], [2, 3, 3, 1], dim=1)
     shift = torch.zeros_like(means2d)
     shift[:, 1] = band_y0[lcids]
-    # the warp rasterizer shifts by band_y0 itself and takes the payload as is
+    # the warp and yang rasterizers shift by band_y0 themselves and take the
+    # payload as is
     means2d = means2d.detach() - shift if warp else means2d - shift
     opac = opac.squeeze(1)
     # The split works on TILE-row granularity; the rasterizer may use smaller
     # tiles (--raster_tile), which test fewer pixels per Gaussian-tile pair.
     rt = args.raster_tile
-    assert not warp or rt == TILE, "--fast_raster warp needs --raster_tile 16"
+    assert not warp or rt == TILE, f"--fast_raster {args.fast_raster} needs --raster_tile 16"
     f = TILE // rt
     rtiles_w, rtiles_h = (W + rt - 1) // rt, tiles_h * f
     rrows = band_rows * f
@@ -322,7 +325,13 @@ def all2all_and_render(pkg, gpuid2tasks, background):
         torch.arange(rtiles_h, device="cuda")[None, :, None] < rrows[:, None, None]
     ).expand(C, rtiles_h, rtiles_w)
     bg = None if background is None else background[None].repeat(C, 1)
-    if warp:
+    if args.fast_raster == "yang":
+        render, _ = grendel_fast.rasterize_yang(
+            payload, band_y0, W, tiles_h * TILE, offsets, flatten_ids, backgrounds=bg,
+            masks=masks, batch=args.yang_batch, ellipse=args.yang_cull == "ellipse",
+            pair=args.yang_reduce == "pair",
+        )
+    elif warp:
         render, _ = grendel_fast.rasterize_warp(
             payload, band_y0, W, tiles_h * TILE, offsets, flatten_ids, backgrounds=bg,
             masks=masks,

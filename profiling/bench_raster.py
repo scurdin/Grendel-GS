@@ -1,12 +1,21 @@
 """Rasterizer kernels of the fast backend on dumped inputs (bench_raster.sbatch).
 
 For each dump (rank 0's bands of one training step: payload, tile lists,
-render gradient), checks the warp rasterizer's image and gradients against
-gsplat's rasterize_to_pixels and times the forward and backward kernels.
+render gradient), checks the images and gradients of the warp rasterizer
+(csrc/raster.cu) and of the Yang et al. 2026 rasterizer (csrc/raster_yang.cu)
+against gsplat's rasterize_to_pixels and times the forward and backward
+kernels. Yang variants: "yang" is the paper's design (bbox cull, batch 192)
+with gsplat's gradient reduction; "b<n>" another batch size, "ell" raster.cu's
+ellipse cull, "pair" raster.cu's two-Gaussian gradient reduction. Yang's
+per-pair packing (yang_pack) is timed separately and counted in fwd+bwd.
 
 Usage: python profiling/bench_raster.py DUMP.pt [DUMP.pt ...]
+BENCH_ONLY="warp2,yang" (comma-separated) restricts the variants (gsplat always runs);
+BENCH_REPS sets the timed repetitions (default 10); BENCH_NOTIME=1 runs each
+kernel once, untimed (for ncu).
 """
 
+import os
 import sys
 
 import torch
@@ -14,11 +23,13 @@ from gsplat.cuda._wrapper import _make_lazy_cuda_func
 
 import grendel_fast
 
-REPS = 10
+REPS = int(os.environ.get("BENCH_REPS", 10))
 failures = []
 
 
 def timed(fn, reps=REPS):
+    if os.environ.get("BENCH_NOTIME"):
+        return float("nan")
     for _ in range(2):
         fn()
     start, stop = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
@@ -72,11 +83,34 @@ def bench(path):
         "gsplat fwd": timed(lambda: g_fwd(*g_args)),
         "gsplat bwd": timed(lambda: g_bwd(*g_args, alpha_g, last_g, v_render, v_alpha, False)),
     }
-    for cull, pix in ((False, 1), (True, 1), (True, 2)):
-        tag = f"warp{pix}" + ("" if cull else " nocull")
-        w_args = (payload, y0, bg, masks, W, H, offsets, ids)
-        rgb, T, last = grendel_fast._C.warp_raster_fwd(*w_args, cull, pix)
-        v_pay = grendel_fast._C.warp_raster_bwd(*w_args, T, last, v_render, cull, pix)
+    w_args = (payload, y0, bg, masks, W, H, offsets, ids)
+    ld = payload.shape[1]
+    packed = grendel_fast._C.yang_pack(payload)
+    times["yang pack"] = timed(lambda: grendel_fast._C.yang_pack(payload))
+    variants = {"warp1 nocull": ("warp", False, 1), "warp1": ("warp", True, 1),
+                "warp2": ("warp", True, 2)}
+    for b in (32, 64, 128, 192, 256):
+        variants["yang" if b == 192 else f"yang b{b}"] = ("yang", False, False, b)
+    variants.update({"yang ell": ("yang", True, False, 192),
+                     "yang pair": ("yang", False, True, 192),
+                     "yang ell pair": ("yang", True, True, 192)})
+    only = os.environ.get("BENCH_ONLY", "").split(",") if os.environ.get("BENCH_ONLY") else None
+    if only:
+        variants = {k: v for k, v in variants.items() if k in only}
+    for tag, cfg in variants.items():
+        if cfg[0] == "warp":
+            _, cull, pix = cfg
+            fwd = lambda: grendel_fast._C.warp_raster_fwd(*w_args, cull, pix)
+            bwd = lambda: grendel_fast._C.warp_raster_bwd(*w_args, T, last, v_render, cull,
+                                                          pix)
+        else:
+            _, ell, pair, b = cfg
+            y_args = (packed, y0, bg, masks, W, H, offsets, ids)
+            fwd = lambda: grendel_fast._C.yang_raster_fwd(*y_args, ell, b)
+            bwd = lambda: grendel_fast._C.yang_raster_bwd(packed, ld, *y_args[1:], T, last,
+                                                          v_render, ell, pair, b)
+        rgb, T, last = fwd()
+        v_pay = bwd()
         compare(f"{tag}: image vs gsplat", rgb, rgb_g, 1e-5)
         # gsplat leaves alphas of masked tiles unwritten
         pm = masks.repeat_interleave(16, 1).repeat_interleave(16, 2)[:, :H, :W]
@@ -84,17 +118,23 @@ def bench(path):
         for k, (name, sl) in enumerate([("means2d", slice(0, 2)), ("conics", slice(2, 5)),
                                         ("colors", slice(5, 8)), ("opacities", slice(8, 9))]):
             compare(f"{tag}: grad {name} vs gsplat", v_pay[:, sl], v_ref[:, sl], 1e-3)
-        times[f"{tag} fwd"] = timed(lambda: grendel_fast._C.warp_raster_fwd(*w_args, cull, pix))
-        times[f"{tag} bwd"] = timed(
-            lambda: grendel_fast._C.warp_raster_bwd(*w_args, T, last, v_render, cull, pix))
+        times[f"{tag} fwd"] = timed(fwd)
+        times[f"{tag} bwd"] = timed(bwd)
     base = times["gsplat fwd"] + times["gsplat bwd"]
     for k, v in times.items():
         print(f"  {k:18s} {v:7.2f} ms")
-    for tag in ("warp1 nocull", "warp1", "warp2"):
-        tot = times[f"{tag} fwd"] + times[f"{tag} bwd"]
-        print(f"  {tag} fwd+bwd {tot:.2f} ms against gsplat {base:.2f} ms: {base / tot:.2f}x "
-              f"(fwd {times['gsplat fwd'] / times[f'{tag} fwd']:.2f}x, "
-              f"bwd {times['gsplat bwd'] / times[f'{tag} bwd']:.2f}x)")
+    ref = "warp2" if "warp2" in variants else None
+    for tag, cfg in variants.items():
+        fwd = times[f"{tag} fwd"] + (times["yang pack"] if cfg[0] == "yang" else 0)
+        tot = fwd + times[f"{tag} bwd"]
+        line = (f"  {tag:13s} fwd+bwd {tot:6.2f} ms: {base / tot:.2f}x gsplat "
+                f"(fwd {times['gsplat fwd'] / fwd:.2f}x, bwd "
+                f"{times['gsplat bwd'] / times[f'{tag} bwd']:.2f}x)")
+        if ref and tag != ref:
+            rt = times[f"{ref} fwd"] + times[f"{ref} bwd"]
+            line += (f", {rt / tot:.2f}x {ref} (fwd {times[f'{ref} fwd'] / fwd:.2f}x, bwd "
+                     f"{times[f'{ref} bwd'] / times[f'{tag} bwd']:.2f}x)")
+        print(line)
 
 
 for p in sys.argv[1:]:
