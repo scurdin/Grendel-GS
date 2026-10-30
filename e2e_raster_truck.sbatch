@@ -12,15 +12,18 @@
 
 # End-to-end leave-one-out of the warp-autonomous rasterizer on a small model:
 # T&T Truck, 4 GPUs, bsz 4, 30k images, --budget $BUDGET (default 1.5M), as
-# test_fast.sbatch's truck_budget4. Runs gsplat's rasterizer
-# (--fast_raster gsplat) and the warp rasterizer alternately, REPS times each,
-# on the same node. Rubble counterpart: e2e_raster.sbatch.
+# test_fast.sbatch's truck_budget4. Runs each of RUNS alternately, REPS times
+# each, on the same node: gsplat (--fast_raster gsplat), warp (the warp
+# rasterizer, default --fast_raster_pix auto: 1 pixel per thread on Truck),
+# warp2 (2 pixels per thread; "warp" before --fast_raster_pix, job 5186415).
+# Rubble counterpart: e2e_raster.sbatch.
 # Set SRC to a worktree of the commit to run.
 
 set -euxo pipefail
 export VENV=/capstor/scratch/cscs/scurdin/venvs/grendel
 export TRUCK=/capstor/scratch/cscs/scurdin/data/tandt/truck
 export SRC=${SRC:-$HOME/Grendel-GS} BUDGET=${BUDGET:-1500000} REPS=${REPS:-2}
+export RUNS=${RUNS:-gsplat warp}
 export OUT=/capstor/scratch/cscs/scurdin/output/e2e_raster_truck_$SLURM_JOB_ID
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 git -C $SRC log -1 --format="commit %h %s" || true
@@ -31,11 +34,16 @@ srun -u bash <<'EOF'
     . $VENV/bin/activate
     cd $SRC
     for REP in $(seq $REPS); do
-        for RAST in gsplat warp; do
+        for RAST in $RUNS; do
             RUN=${RAST}_$REP
+            case $RAST in
+                gsplat) ARGS="--fast_raster gsplat" ;;
+                warp) ARGS="--fast_raster warp" ;;
+                warp2) ARGS="--fast_raster warp --fast_raster_pix 2" ;;
+            esac
             echo "=== $RUN $(date)"
             python -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=4 \
-                train.py -s $TRUCK --backend fast --fast_raster $RAST --budget $BUDGET \
+                train.py -s $TRUCK --backend fast $ARGS --budget $BUDGET \
                 --bsz 4 --iterations 30000 --eval --log_interval 250 \
                 --test_iterations 7000 15000 30000 --save_iterations 30000 \
                 --enable_timer --end2end_time --model_path $OUT/$RUN < /dev/null

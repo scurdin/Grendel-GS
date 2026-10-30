@@ -26,7 +26,7 @@ per pair), --fast_bounds 3sigma (gsplat's square bounds), --fast_raster_bwd
 lane (with --fast_raster gsplat: per-lane gradient atomics, as 3DGS),
 --fast_ssim fused (per-band fused SSIM, PyTorch L1) or torch (Grendel's
 PyTorch SSIM), --fast_adam foreach (PyTorch's default Adam), --balance
-uniform.
+uniform, --fast_raster_pix 2 (2 pixels per thread on few tiles too).
 """
 
 import math
@@ -88,6 +88,25 @@ class _RoutePairs(torch.autograd.Function):
         dist.all_to_all_single(back, g, send_counts, recv_counts, group=utils.DEFAULT_GROUP)
         grads = grendel_fast.scatter_pairs_grad(send_idx, back, ctx.n_pairs)
         return grads + (None,) * 5
+
+
+# Below these many rendered tiles per SM, the warp rasterizer's forward
+# (backward) runs 1 pixel per thread instead of 2. With 2, each 16x16 tile is
+# 4 warps instead of 8, so its heaviest tiles take longer; on few tiles they
+# finish last on a few SMs while the rest idle (Truck, one 979x560 band, 16
+# tiles per SM: average SM busy 48% of the forward with 2, 66% with 1).
+# Calibrated on GH200 (132 SMs) with Truck's bands copied 1-16 times
+# (bench_raster.sbatch truckprof): 1 pixel wins the forward up to 132 tiles per
+# SM, loses from 263; wins the backward at 16, loses from 33.
+PIX1_TILES_PER_SM = (192, 24)
+
+
+def raster_pix(mode, tiles):
+    """Pixels per thread of the warp rasterizer's forward and backward."""
+    if mode != "auto":
+        return int(mode), int(mode)
+    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    return tuple(1 if tiles < t * sms else 2 for t in PIX1_TILES_PER_SM)
 
 
 def all_to_all(x, send_counts, recv_counts, differentiable):
@@ -332,9 +351,10 @@ def all2all_and_render(pkg, gpuid2tasks, background):
             pair=args.yang_reduce == "pair",
         )
     elif warp:
+        pix, pix_bwd = raster_pix(args.fast_raster_pix, sum(t[2] - t[1] for t in tasks) * rtiles_w)
         render, _ = grendel_fast.rasterize_warp(
             payload, band_y0, W, tiles_h * TILE, offsets, flatten_ids, backgrounds=bg,
-            masks=masks,
+            masks=masks, pix=pix, pix_bwd=pix_bwd,
         )
     elif args.fast_raster_bwd == "lane":
         render, _ = grendel_fast.rasterize_packed(

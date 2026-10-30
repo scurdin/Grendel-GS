@@ -22,6 +22,8 @@
 #          dumped): images and gradients of each kernel against gsplat's, and
 #          kernel times (with MINB="4 5" also the warp backward capped at 4 and
 #          5 blocks per SM)
+#   truckprof  Truck dumps, warp1 against warp2 with the band copied
+#          1-16 times (BENCH_COPIES); ncu --set full on both at 1 and 8 copies
 #   ncu    ncu --set full on the forward and backward of warp1, warp2, yang,
 #          yang pair, yang ell pair (bench_raster.py untimed), first Rubble dump
 # e.g. `sbatch --export=ALL,PHASES="build bench" bench_raster.sbatch`
@@ -87,6 +89,22 @@ srun -u bash <<'EOF'
             GRENDEL_RASTER_BWD_MINB=$M CUDA_VISIBLE_DEVICES=0 \
                 python profiling/bench_raster.py $DUMP/raster_rk0_call*.pt < /dev/null | grep "bwd\|FAIL"
         done
+    fi
+    if [[ " $PHASES " == *" truckprof "* ]]; then
+        echo "=== truckprof $(date)"
+        BENCH_ONLY="warp1,warp2" BENCH_COPIES=1,2,4,8,16 BENCH_REPS=50 CUDA_VISIBLE_DEVICES=0 \
+            python profiling/bench_raster.py $DUMP_TRUCK/raster_rk0_call*.pt < /dev/null
+        echo "truckbench_exit $?"
+        TORCH_LIB=$(python -c "import os, torch; print(os.path.join(os.path.dirname(torch.__file__), 'lib'))")
+        BENCH_ONLY="warp1,warp2" BENCH_COPIES=1,8 BENCH_NOTIME=1 \
+        CUDA_VISIBLE_DEVICES=0 ncu --set full --import-source yes \
+            --metrics sm__cycles_active.min,sm__cycles_active.max,sm__cycles_active.avg \
+            -k regex:'raster_(fwd|bwd)_kernel' \
+            -f -o $OUT/truck_ncu env LD_LIBRARY_PATH=$TORCH_LIB:$LD_LIBRARY_PATH \
+            python profiling/bench_raster.py $DUMP_TRUCK/raster_rk0_call7400.pt < /dev/null > $OUT/truck_ncu.log 2>&1
+        echo "truckncu_exit $?"
+        ncu --import $OUT/truck_ncu.ncu-rep --page details --csv > $OUT/truck_ncu_details.csv || true
+        ncu --import $OUT/truck_ncu.ncu-rep --page raw --csv > $OUT/truck_ncu_raw.csv || true
     fi
     if [[ " $PHASES " == *" ncu "* ]]; then
         echo "=== ncu $(date)"

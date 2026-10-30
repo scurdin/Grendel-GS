@@ -182,6 +182,9 @@ class DistributionParams(ParamGroup):
         # backward with a thread per pair. fast_ssim fused: per-band fused SSIM
         # and PyTorch L1 instead of one L1 + SSIM kernel pair over all bands.
         self.fast_raster = "warp"  # "warp" (csrc/raster.cu), "gsplat", "yang"
+        # Pixels per thread of the warp rasterizer, forward and backward
+        # separately: "auto" picks 1 on few tiles per SM (see fast.py), else 2.
+        self.fast_raster_pix = "auto"  # "auto", "1", "2"
         # fast_raster yang: block-batched rasterizer with warp-level bbox culling
         # (Yang et al. 2026, csrc/raster_yang.cu): entries per shared batch,
         # cull "bbox" (paper) or "ellipse" (raster.cu's test), backward

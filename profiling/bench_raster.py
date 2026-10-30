@@ -12,7 +12,8 @@ per-pair packing (yang_pack) is timed separately and counted in fwd+bwd.
 Usage: python profiling/bench_raster.py DUMP.pt [DUMP.pt ...]
 BENCH_ONLY="warp2,yang" (comma-separated) restricts the variants (gsplat always runs);
 BENCH_REPS sets the timed repetitions (default 10); BENCH_NOTIME=1 runs each
-kernel once, untimed (for ncu).
+kernel once, untimed (for ncu); BENCH_COPIES="1,8" also runs each dump with its
+bands copied k times (same work per band, k times the blocks per launch).
 """
 
 import os
@@ -54,8 +55,24 @@ def compare(name, a, b, tol):
         failures.append(name)
 
 
-def bench(path):
-    d = torch.load(path, map_location="cuda", weights_only=False)
+def copies(d, k):
+    """The dump's bands repeated k times, as if one launch rendered k copies."""
+    if k == 1:
+        return d
+    P, n, C = d["payload"].shape[0], d["flatten_ids"].numel(), d["offsets"].shape[0]
+    r = dict(d)
+    r["payload"] = d["payload"].repeat(k, 1)
+    r["lcids"] = torch.cat([d["lcids"] + i * C for i in range(k)])
+    r["flatten_ids"] = torch.cat([d["flatten_ids"] + i * P for i in range(k)])
+    r["offsets"] = torch.cat([d["offsets"] + i * n for i in range(k)])
+    for key in ("band_y0", "masks", "v_render", "render"):
+        r[key] = d[key].repeat(k, *[1] * (d[key].dim() - 1))
+    if d["bg"] is not None:
+        r["bg"] = d["bg"].repeat(k, 1)
+    return r
+
+
+def bench(d, path):
     payload, y0, lcids = d["payload"], d["band_y0"], d["lcids"]
     W, H, offsets, ids, bg = d["W"], d["H"], d["offsets"], d["flatten_ids"], d["bg"]
     masks = d["masks"].contiguous()
@@ -138,6 +155,9 @@ def bench(path):
 
 
 for p in sys.argv[1:]:
-    bench(p)
+    dump = torch.load(p, map_location="cuda", weights_only=False)
+    for k in map(int, os.environ.get("BENCH_COPIES", "1").split(",")):
+        bench(copies(dump, k), p if k == 1 else f"{p} x{k}")
+    del dump
 print("ALL OK" if not failures else f"FAILED: {failures}")
 sys.exit(1 if failures else 0)

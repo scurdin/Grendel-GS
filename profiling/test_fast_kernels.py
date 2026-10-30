@@ -238,6 +238,11 @@ img_1, _ = grendel_fast.rasterize_warp(payload, torch.zeros(C, device=dev), W, H
 g_1 = torch.autograd.grad((img_1 * v_img).sum(), payload)[0]
 check("warp raster: 1 vs 2 pixels per thread, image", img_1, img_w, 0)
 check("warp raster: 1 vs 2 pixels per thread, grads", g_1, g_w, 1e-4)
+img_12, _ = grendel_fast.rasterize_warp(payload, torch.zeros(C, device=dev), W, H, offs,
+                                        ours_ids[2], backgrounds=bg, masks=masks, pix=1,
+                                        pix_bwd=2)
+g_12 = torch.autograd.grad((img_12 * v_img).sum(), payload)[0]
+check("warp raster: 1 pixel per thread forward, 2 backward, grads", g_12, g_w, 1e-5)
 band_w, _ = grendel_fast.rasterize_warp(
     payload[k], torch.tensor([r0 * 16.0], device=dev), W, (r1 - r0) * 16,
     isect_offset_encode(band_ids[1], 1, tw, r1 - r0), band_ids[2])
