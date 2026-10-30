@@ -945,12 +945,63 @@ and 7401 of 7500: one 979x528-560 band, 0.44-0.46M pairs, 1.2-1.3M isects;
 
 - Yang's design is still slower than warp2 (0.85-0.87x), but 1 pixel per
   lane wins on this small image, in the forward (1.5x).
-- Likely cause (not profiled): parallelism. A 979x560 band has 2,170 tiles;
-  warp2's 128-thread blocks give 8.7k warps, ~1.6 waves at its 62.5%
-  theoretical occupancy on 132 SMs, against 17.4k warps with 1 pixel per lane.
-  Rubble's bands have 5 x 62k tiles.
-- The rasterizer is ~1.2 ms of ~7 ms per Truck step (e2e_raster_truck,
-  job 5186415), so choosing 1 pixel per lane there would gain ≤3% per step.
+
+#### Why 1 pixel per lane wins on Truck
+
+The cause is the tail of the launch, not the work. Copying the band k times
+(`BENCH_COPIES`, same lists, k times the blocks; `truckprof` phase, job
+5216348, 50 reps) moves warp1 from ahead to behind:
+
+| copies (tiles per SM) | warp1 vs warp2, fwd+bwd | fwd | bwd |
+|---|---|---|---|
+| 1 (16) | 1.21-1.22x | 1.47-1.58x | 1.03-1.07x |
+| 2 (33) | 1.03-1.09x | 1.24-1.29x | 0.93-0.98x |
+| 4 (66) | 0.93-0.97x | 1.09-1.15x | 0.87-0.88x |
+| 8 (132) | 0.90-0.92x | 1.01-1.04x | 0.85-0.87x |
+| 16 (263) | 0.88-0.89x | 0.96-0.99x | 0.84-0.85x |
+
+ncu (`--set full`, call 7400, 1 and 8 copies; SM active cycles min / mean /
+max against elapsed cycles):
+
+| | instr. (M) | elapsed (k cycles) | SM active, mean / max | IPC (elapsed) | achieved occ. |
+|---|---|---|---|---|---|
+| warp1 fwd, 1 copy | 161 | 619 | 408 / 618 (66%) | 1.98 | 69% |
+| warp2 fwd, 1 copy | 152 | 1003 | 484 / 1003 (**48%**) | 1.15 | 36% |
+| warp1 bwd, 1 copy | 409 | 1153 | 944 / 1159 (82%) | 2.67 | 38% |
+| warp2 bwd, 1 copy | 331 | 1213 | 849 / 1186 (70%) | 2.12 | 32% |
+| warp1 fwd, 8 copies | 1289 | 2919 | 2782 / 2884 (95%) | 3.40 | 82% |
+| warp2 fwd, 8 copies | 1216 | 2925 | 2745 / 2903 (94%) | 3.19 | 52% |
+
+- warp2 executes fewer instructions (fwd 152M vs 161M), but on one band the
+  average SM is busy only 48% of the forward: the kernel ends when the
+  last SM finishes its heaviest tiles. With 2 pixels per lane a tile is 4
+  warps instead of 8, so each heavy tile's critical path is longer. With 8
+  copies every SM stays busy (94-95%) and the instruction count decides.
+- Not a shortage of resident warps at launch: warp2 fits 10 blocks per SM
+  (1.64 waves of 2,170 tiles), warp1 8 (2.05 waves).
+
+#### Pixels per lane by tile count (`--fast_raster_pix auto`, default)
+
+The forward and backward share only per-pixel T and last contributor, so
+each picks its own pixels per lane (`raster_pix` in
+`gaussian_renderer/fast.py`; unit test: forward 1 + backward 2 equals 2 + 2).
+1 pixel below 192 (forward) and 24 (backward) rendered tiles per SM, from the
+table above. Rubble (~1,900 tiles per SM per step) keeps 2 + 2; Truck on 4
+GPUs (16 per SM) gets 1 + 1.
+
+Truck end to end (`e2e_raster_truck.sbatch` RUNS="warp2 warp" REPS=3,
+alternating on one node, job 5216352; commit 84b8e37):
+
+| | training s | test PSNR (30k) |
+|---|---|---|
+| `--fast_raster_pix 2` | 52.7 / 52.9 / 53.0 | 25.11 / 24.96 / 25.05 |
+| auto (1 + 1) | 48.6 / 50.4 / 50.8 | 25.11 / 25.10 / 25.06 |
+
+1.06x (52.9 vs 50.0 s mean; earlier estimate ≤3% from bench times was too
+low: after densification the timed backward drops 2.0-2.1 to 1.8 ms and the
+forward render 1.3-1.4 to 1.1-1.2 ms). Against gsplat's rasterizer (61.0 /
+60.5 s, job 5186415) the warp rasterizer now gives 1.22x on Truck instead of
+1.15x.
 
 Per step, Rubble 31.9M, 4 GPUs, bsz 16 (`ablate_fast.sbatch`, job 5215575;
 F10 with the rasterizer swapped):
