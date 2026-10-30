@@ -867,6 +867,100 @@ ncu (`--set full`, first dump; jobs 5113442, 5113620):
 - Register caps (`__launch_bounds__` for 4 or 5 blocks per SM) did not help
   (job 5113442).
 
+### Against Yang et al. 2026 (branch `yang-raster`)
+
+Yang, Drettakis, Bernstein, "Warp-Level Culling for Efficient Blending in 3D
+Gaussian Splatting", PACMCGIT 9(4), 2026, doi:10.1145/3820019, reimplemented
+on the same tile lists (`csrc/raster_yang.cu`, `--fast_raster yang`):
+block-shared batches of 192 entries with block barriers, one pixel per
+thread, each warp an 8x4 sub-tile, one ballot per 32 entries on the entry's
+bounding box (uint16, precomputed per pair by `yang_pack`), 128-bit packed
+entries. The paper has no backward; this one keeps the same structure with
+gsplat's per-value warp sums and lane-0 atomics. Switches: `--yang_cull
+ellipse` (raster.cu's ellipse test), `--yang_reduce pair` (raster.cu's pair
+butterfly), `--yang_batch`. Images equal gsplat's bit for bit for every
+variant (unit tests, job 5215572; bench, jobs 5215573, 5215586).
+
+Kernel times on the two Rubble dumps (1 GPU, as above; fwd includes
+`yang_pack`, 0.28-0.35 ms; job 5215586, job 5215573 within 0.5%):
+
+| | Batches + barriers | px/lane | Cull | Bwd reduction | fwd ms | bwd ms | fwd+bwd vs warp2 |
+|---|---|---|---|---|---|---|---|
+| gsplat | yes (256) | 1 | none | warp sums | 22.2-23.1 | 75.1-76.5 | 0.42-0.44x |
+| **yang** (paper) | yes (192) | 1 | bbox 8x4 | warp sums | 15.0-15.7 | 53.3-56.8 | **0.59-0.60x** |
+| yang ell | yes (192) | 1 | ellipse 8x4 | warp sums | 14.2-14.8 | 53.0-56.3 | 0.61x |
+| yang pair | yes (192) | 1 | bbox 8x4 | pair | 15.2-15.7 | 37.7-39.4 | 0.78x |
+| yang ell pair | yes (192) | 1 | ellipse 8x4 | pair | 14.1-14.7 | 37.1-38.8 | 0.80-0.81x |
+| warp1 | no | 1 | ellipse 8x4 | pair | 13.9-14.5 | 37.1-39.2 | 0.80-0.81x |
+| **warp2** (`faster`) | no | 2 | ellipse 8x8 | pair | 12.5-12.8 | 28.9-30.0 | 1.00x |
+
+Batch size (yang, fwd+bwd): 32: 71.0-74.7, 64: 69.2-73.0, 128: 68.6-72.6,
+192: 68.4-72.4, 256: 68.4-72.4 ms. Flat from 128 up; no distinct optimum at
+192 on GH200.
+
+ncu (`--set full`, first dump, job 5215573):
+
+| | instr. (G) | IPC | regs | occupancy (ach. / theor.) | RED instr. | top stalls |
+|---|---|---|---|---|---|---|
+| warp1 fwd | 13.67 | 3.69 | 32 | 88 / 100 | — | not_selected 37%, wait 21% |
+| yang fwd | 14.72 | 3.74 | 32 | 96 / 100 | — | not_selected 31%, **barrier 21%** |
+| yang ell fwd | 13.69 | 3.70 | 32 | 96 / 100 | — | not_selected 30%, barrier 22% |
+| warp2 fwd | 11.87 | 3.64 | 46 | 57 / 62.5 | — | not_selected 31%, wait 28% |
+| warp1 bwd | 36.99 | 3.65 | 59 | 45 / 50 | 108M | not_selected 39%, wait 18% |
+| yang bwd | 43.31 | **2.97** | 40 | 70 / 75 | **1936M** | not_selected 27%, barrier 23%, **mio_throttle 17%** |
+| yang pair bwd | 37.05 | 3.63 | 54 | 46 / 50 | 108M | not_selected 36%, wait 18%, barrier 11% |
+| yang ell pair bwd | 36.25 | 3.61 | 57 | 46 / 50 | 108M | not_selected 37%, wait 17%, barrier 11% |
+| warp2 bwd | 27.15 | 3.52 | 71 | 39 / 44 | 63M | not_selected 39%, wait 19% |
+
+Where the 1.69x between Yang's design and `faster` comes from (Rubble):
+- **Backward reduction, 1.29-1.32x of fwd+bwd.** Nine warp sums and nine lane-0
+  atomics per (warp, entry) issue 18x the RED instructions of the pair
+  butterfly (1936M vs 108M: ~215M evaluated (warp, entry) pairs with a
+  valid lane); the atomics queue (`mio_throttle`) and IPC drops to 2.97.
+- **Block barriers: none measurable.** yang ell pair matches warp1 within
+  1% in both kernels. Barrier stalls are 21-23% of the samples but are
+  hidden: 32 registers give 96% achieved occupancy in the forward, so other
+  blocks issue meanwhile. Yang et al. found barrier stalls in ncu's source
+  view (RTX GPUs); their ablation does not isolate the barriers' cost.
+- **Bbox instead of ellipse: 1.03x.** The box admits entries the
+  ellipse rejects: +7.5% forward instructions (14.72 vs 13.69 G).
+- **2 pixels per lane: 1.23-1.25x** (warp1 vs warp2), mostly the backward:
+  37.0 vs 27.1 G instructions, 108M vs 63M atomics.
+
+Forward only (the paper's scope): yang 1.42-1.53x gsplat's forward, warp2
+1.73-1.85x, so warp2 1.20-1.22x yang. Yang et al. report 17% lower frame
+time than Faster-GS (whole pipeline, RTX GPUs); not comparable directly.
+
+Truck (T&T, rank 0 of 4 GPUs, bsz 4, `--budget 1.5e6`, training calls 7400
+and 7401 of 7500: one 979x528-560 band, 0.44-0.46M pairs, 1.2-1.3M isects;
+`truckdump` phase, job 5215573; bench job 5215586; ~1 ms kernels, 10 reps):
+
+| | fwd+bwd ms | vs gsplat | vs warp2 (fwd, bwd) |
+|---|---|---|---|
+| warp2 | 1.16-1.26 | 1.71-1.75x | 1.00x |
+| warp1 | 0.94-1.05 | **2.09-2.10x** | **1.20-1.23x** (1.47-1.57x, 1.04-1.05x) |
+| yang (paper) | 1.35-1.45 | 1.46-1.52x | 0.85-0.87x |
+| yang pair | 1.13-1.24 | 1.74-1.78x | 1.01-1.02x |
+| yang ell pair | 1.12-1.23 | 1.76-1.79x | 1.02-1.03x |
+
+- Yang's design is still slower than warp2 (0.85-0.87x), but 1 pixel per
+  lane wins on this small image, in the forward (1.5x).
+- Likely cause (not profiled): parallelism. A 979x560 band has 2,170 tiles;
+  warp2's 128-thread blocks give 8.7k warps, ~1.6 waves at its 62.5%
+  theoretical occupancy on 132 SMs, against 17.4k warps with 1 pixel per lane.
+  Rubble's bands have 5 x 62k tiles.
+- The rasterizer is ~1.2 ms of ~7 ms per Truck step (e2e_raster_truck,
+  job 5186415), so choosing 1 pixel per lane there would gain ≤3% per step.
+
+Per step, Rubble 31.9M, 4 GPUs, bsz 16 (`ablate_fast.sbatch`, job 5215575;
+F10 with the rasterizer swapped):
+
+| Run | ms/step | vs F10 | backward | fwd render |
+|---|---|---|---|---|
+| F10 (warp2) | 105.6 | | 49.5 | 20.1 |
+| Yraster (yang, paper) | 134.0 | 1.27x slower | 74.9 | 22.7 |
+| Yraster_pair | 117.3 | 1.11x slower | 58.9 | 22.6 |
+
 ### Per step on Rubble (`ablate_fast.sbatch`, job 5113619)
 
 31.9M, 4 GPUs, bsz 16, first 600 views, 200 steps per run; cumulative:
