@@ -220,9 +220,9 @@ from gsplat.cuda._wrapper import _make_lazy_cuda_func  # noqa: E402
 _, alpha_g, _ = _make_lazy_cuda_func("rasterize_to_pixels_fwd")(
     *[x.detach().contiguous() for x in leaves], bg, masks, W, H, 16, offs, ours_ids[2])
 w_args = (payload.detach(), torch.zeros(C, device=dev), bg, masks, W, H, offs, ours_ids[2])
-_, T_w, last_w = grendel_fast._C.warp_raster_fwd(*w_args, True, 2)
+_, T_w, last_w = grendel_fast._C.warp_raster_fwd(*w_args, True, 2, 8)
 T_gs = torch.where(T_w == 1, T_w, 1 - alpha_g[..., 0]).contiguous()
-g_wgs = grendel_fast._C.warp_raster_bwd(*w_args, T_gs, last_w, v_img.contiguous(), True, 2)
+g_wgs = grendel_fast._C.warp_raster_bwd(*w_args, T_gs, last_w, v_img.contiguous(), True, 2, 8)
 for name, sl in [("means2d", slice(0, 2)), ("conics", slice(2, 5)),
                  ("colors", slice(5, 8)), ("opacities", slice(8, 9))]:
     check(f"warp raster with gsplat's T_final: grad {name}", g_wgs[:, sl], g_g[:, sl], 1e-4)
@@ -248,6 +248,13 @@ img_4, _ = grendel_fast.rasterize_warp(payload, torch.zeros(C, device=dev), W, H
 g_4 = torch.autograd.grad((img_4 * v_img).sum(), payload)[0]
 check("warp raster: 4 vs 2 pixels per thread, image", img_4, img_w, 0)
 check("warp raster: 4 vs 2 pixels per thread, grads", g_4, g_w, 1e-4)
+for pix, rw in [(1, 4), (1, 16), (2, 4), (2, 16), (4, 16)]:
+    img_s, _ = grendel_fast.rasterize_warp(payload, torch.zeros(C, device=dev), W, H, offs,
+                                           ours_ids[2], backgrounds=bg, masks=masks, pix=pix,
+                                           rect_w=rw)
+    g_s = torch.autograd.grad((img_s * v_img).sum(), payload)[0]
+    check(f"warp raster: {pix} px, {rw} wide vs 2 px, 8 wide, image", img_s, img_w, 0)
+    check(f"warp raster: {pix} px, {rw} wide vs 2 px, 8 wide, grads", g_s, g_w, 1e-4)
 band_w, _ = grendel_fast.rasterize_warp(
     payload[k], torch.tensor([r0 * 16.0], device=dev), W, (r1 - r0) * 16,
     isect_offset_encode(band_ids[1], 1, tw, r1 - r0), band_ids[2])

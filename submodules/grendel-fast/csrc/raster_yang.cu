@@ -118,7 +118,7 @@ __global__ void __launch_bounds__(BLOCK)
     float4 *s_mb = smem, *s_co = smem + batch, *s_col = smem + 2 * batch;
     const Warp<1> s(C, n_isects, y0s, masks, tile_w, tile_h, offsets);
     const int tid = threadIdx.x;
-    const int i = s.row(0), j = s.x0 + (s.lane & 7);
+    const int i = s.row(0), j = s.col();
     const int iy0 = s.yb + (int)s.y0;
     const float py = i + 0.5f + s.y0;
 
@@ -200,7 +200,7 @@ __global__ void __launch_bounds__(BLOCK)
     if (!s.active) // whole block
         return;
     const int tid = threadIdx.x;
-    const int i = s.row(0), j = s.x0 + (s.lane & 7);
+    const int i = s.row(0), j = s.col();
     const int iy0 = s.yb + (int)s.y0;
     const float py = i + 0.5f + s.y0;
 

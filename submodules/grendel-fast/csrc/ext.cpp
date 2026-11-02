@@ -53,7 +53,7 @@ warp_raster_fwd(const torch::Tensor &payload, const torch::Tensor &y0s,
            const c10::optional<torch::Tensor> &bgs,
            const c10::optional<torch::Tensor> &masks, int64_t W, int64_t H,
            const torch::Tensor &offsets, const torch::Tensor &flatten_ids, bool cull,
-           int64_t pix);
+           int64_t pix, int64_t rect_w);
 
 torch::Tensor warp_raster_bwd(const torch::Tensor &payload, const torch::Tensor &y0s,
                          const c10::optional<torch::Tensor> &bgs,
@@ -61,7 +61,7 @@ torch::Tensor warp_raster_bwd(const torch::Tensor &payload, const torch::Tensor 
                          int64_t H, const torch::Tensor &offsets,
                          const torch::Tensor &flatten_ids, const torch::Tensor &T,
                          const torch::Tensor &last, const torch::Tensor &v_rgb,
-                         bool cull, int64_t pix);
+                         bool cull, int64_t pix, int64_t rect_w);
 
 torch::Tensor yang_pack(const torch::Tensor &payload);
 

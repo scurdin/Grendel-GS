@@ -119,39 +119,41 @@ def rasterize_packed(means2d, conics, colors, opacities, width, height, tile_siz
 class _RasterWarp(torch.autograd.Function):
     @staticmethod
     def forward(ctx, payload, y0s, backgrounds, masks, width, height, offsets,
-                flatten_ids, cull, pix, pix_bwd):
+                flatten_ids, cull, pix, pix_bwd, rect_w, rect_w_bwd):
         rgb, T, last = _C.warp_raster_fwd(payload, y0s, backgrounds, masks, width, height,
-                                          offsets, flatten_ids, cull, pix)
+                                          offsets, flatten_ids, cull, pix, rect_w)
         ctx.save_for_backward(payload, y0s, backgrounds, masks, offsets, flatten_ids, T,
                               last)
-        ctx.dims = (width, height, cull, pix_bwd)
+        ctx.dims = (width, height, cull, pix_bwd, rect_w_bwd)
         ctx.mark_non_differentiable(T)
         return rgb, T
 
     @staticmethod
     def backward(ctx, v_rgb, v_T):
         payload, y0s, backgrounds, masks, offsets, flatten_ids, T, last = ctx.saved_tensors
-        width, height, cull, pix = ctx.dims
+        width, height, cull, pix, rect_w = ctx.dims
         v_payload = _C.warp_raster_bwd(payload, y0s, backgrounds, masks, width, height,
                                        offsets, flatten_ids, T, last, v_rgb.contiguous(),
-                                       cull, pix)
-        return (v_payload,) + (None,) * 10
+                                       cull, pix, rect_w)
+        return (v_payload,) + (None,) * 12
 
 
 def rasterize_warp(payload, y0s, width, height, offsets, flatten_ids, backgrounds=None,
-                   masks=None, cull=True, pix=2, pix_bwd=None):
+                   masks=None, cull=True, pix=2, pix_bwd=None, rect_w=8, rect_w_bwd=None):
     """Warp-autonomous rasterizer (csrc/raster.cu) on 16x16 tile lists.
     payload [P, >= 9] = means2d (2), conic (3), rgb (3), opacity per pair (other
     columns are ignored and get zero gradients), means in
     image coordinates; row i of camera c's band is image row i + y0s[c].
     Returns rgb [C, H, W, 3] and the final transmittance [C, H, W]; gradients
     flow to payload only. pix: pixels per thread (1, 2 or 4) of the forward, pix_bwd
-    of the backward (default pix); the two share only per-pixel outputs, so any
-    pair gives the same image and gradients."""
+    of the backward (default pix); rect_w, rect_w_bwd: width of a warp's pixel
+    rect (4, 8 or 16; 4 not with 4 pixels per thread). The two passes share only
+    per-pixel outputs, so any choice gives the same image and gradients."""
     return _RasterWarp.apply(
         payload.contiguous(), y0s.contiguous().float(), _opt(backgrounds), _opt(masks),
         width, height, offsets.contiguous(), flatten_ids.contiguous(), cull, pix,
-        pix if pix_bwd is None else pix_bwd,
+        pix if pix_bwd is None else pix_bwd, rect_w,
+        rect_w if rect_w_bwd is None else rect_w_bwd,
     )
 
 

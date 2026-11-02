@@ -4,7 +4,8 @@ For each dump (rank 0's bands of one training step: payload, tile lists,
 render gradient), checks the images and gradients of the warp rasterizer
 (csrc/raster.cu) and of the Yang et al. 2026 rasterizer (csrc/raster_yang.cu)
 against gsplat's rasterize_to_pixels and times the forward and backward
-kernels. Warp variants: "warp<n>" with n = 1, 2, 4 pixels per thread. Yang variants: "yang" is the paper's design (bbox cull, batch 192)
+kernels. Warp variants: "warp<n>" with n = 1, 2, 4 pixels per thread,
+"warp<n>w<m>" with a rect m = 4 or 16 pixels wide instead of 8. Yang variants: "yang" is the paper's design (bbox cull, batch 192)
 with gsplat's gradient reduction; "b<n>" another batch size, "ell" raster.cu's
 ellipse cull, "pair" raster.cu's two-Gaussian gradient reduction. Yang's
 per-pair packing (yang_pack) is timed separately and counted in fwd+bwd.
@@ -144,8 +145,9 @@ def bench(d, path):
     ld = payload.shape[1]
     packed = grendel_fast._C.yang_pack(payload)
     fns["yang pack"] = lambda: grendel_fast._C.yang_pack(payload)
-    variants = {"warp1 nocull": ("warp", False, 1), "warp1": ("warp", True, 1),
-                "warp2": ("warp", True, 2), "warp4": ("warp", True, 4)}
+    variants = {"warp1 nocull": ("warp", False, 1, 8)}
+    for pix, rw in [(1, 4), (1, 8), (1, 16), (2, 4), (2, 8), (2, 16), (4, 8), (4, 16)]:
+        variants[f"warp{pix}" if rw == 8 else f"warp{pix}w{rw}"] = ("warp", True, pix, rw)
     for b in (32, 64, 128, 192, 256):
         variants["yang" if b == 192 else f"yang b{b}"] = ("yang", False, False, b)
     variants.update({"yang ell": ("yang", True, False, 192),
@@ -156,11 +158,11 @@ def bench(d, path):
         variants = {k: v for k, v in variants.items() if k in only}
     for tag, cfg in variants.items():
         if cfg[0] == "warp":
-            _, cull, pix = cfg
-            fwd = functools.partial(grendel_fast._C.warp_raster_fwd, *w_args, cull, pix)
+            _, cull, pix, rw = cfg
+            fwd = functools.partial(grendel_fast._C.warp_raster_fwd, *w_args, cull, pix, rw)
             rgb, T, last = fwd()
             bwd = functools.partial(grendel_fast._C.warp_raster_bwd, *w_args, T, last,
-                                    v_render, cull, pix)
+                                    v_render, cull, pix, rw)
         else:
             _, ell, pair, b = cfg
             y_args = (packed, y0, bg, masks, W, H, offsets, ids)

@@ -33,6 +33,8 @@
 #   pixncu  ncu --set full (+ global reductions) on warp1, warp2, warp4: Truck
 #          and Playroom at 1 and 16 copies, Rubble's first band, Rubble;
 #          summarized by profiling/ncu_summary.py
+#   pixsweep and pixncu take other variants from PIX_VARIANTS, e.g. the rect
+#          shapes "warp1w4,warp1,warp1w16,warp2w4,warp2,warp2w16,warp4,warp4w16"
 # e.g. `sbatch --export=ALL,PHASES="build bench" bench_raster.sbatch`
 
 set -euxo pipefail
@@ -138,7 +140,7 @@ srun -u bash <<'EOF'
         echo "ncu_exit $?"
         ncu --import $OUT/raster_ncu.ncu-rep --page details --csv > $OUT/raster_ncu_details.csv || true
     fi
-    PIX="warp1,warp2,warp4"
+    PIX=${PIX_VARIANTS:-warp1,warp2,warp4}
     if [[ " $PHASES " == *" pixsweep "* ]]; then
         echo "=== pixsweep $(date)"
         for D in $DUMP_TRUCK $DUMP_PLAY; do

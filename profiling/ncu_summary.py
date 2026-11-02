@@ -30,7 +30,13 @@ def kernel_tag(name):
         return name[:40]
     args = [a.strip() for a in m.group(3).split(",")]
     tag = f"{m.group(1)} {m.group(2)}"
-    return f"{tag} pix {args[-1]}" if m.group(1) == "raster" else f"{tag} <{','.join(args)}>"
+    if m.group(1) != "raster":
+        return f"{tag} <{','.join(args)}>"
+    # <CULL, PIX, WIDTH> forward, <CULL, BG, PIX, WIDTH> backward; older reports
+    # have no WIDTH (8)
+    if len(args) == (3 if m.group(2) == "fwd" else 4):
+        return f"{tag} {args[-2]} px {args[-1]} wide"
+    return f"{tag} {args[-1]} px 8 wide"
 
 
 def summary(path):

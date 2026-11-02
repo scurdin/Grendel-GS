@@ -4,14 +4,15 @@
 // and so the same image as gsplat's rasterize_to_pixels; the work is
 // organised differently:
 //
-// 1. Each warp of a tile owns an 8x(4 PIX) pixel rect, PIX = 1, 2 or 4
-//    pixels per lane (rows y, y + 4, ...), and walks the tile's list on its own, 32 entries at a
-//    time: every lane loads one entry and tests its alpha = 1/255 ellipse
-//    against the warp's rect (exact x-range over the rect's rows, as tiles.cu
-//    does for tiles). One ballot gives the entries the warp has to look at;
-//    the others are skipped without evaluating a pixel. This is per-warp
-//    culling below the tile size without sorting more keys. There are no
-//    block-wide barriers: warps of a tile never wait for each other.
+// 1. Each warp of a tile owns a WIDTH x (32 PIX / WIDTH) pixel rect, PIX =
+//    1, 2 or 4 pixels per lane, WIDTH = 4, 8 (default) or 16, and walks the
+//    tile's list on its own, 32 entries at a time: every lane loads one
+//    entry and tests its alpha = 1/255 ellipse against the warp's rect (exact
+//    x-range over the rect's rows, as tiles.cu does for tiles). One ballot
+//    gives the entries the warp has to look at; the others are skipped
+//    without evaluating a pixel. This is per-warp culling below the tile size
+//    without sorting more keys. There are no block-wide barriers: warps of a
+//    tile never wait for each other.
 // 2. The backward sums each Gaussian's 9 gradient values over the warp (and a
 //    lane's PIX pixels) before one atomic per value, as gsplat does, but two
 //    Gaussians at a time with a transposed (reduce-scatter) butterfly: 20
@@ -44,8 +45,8 @@ template <int WARPS> struct Slots {
 
 // Lane loads list entry idx into its slot; returns whether the warp's rect
 // may see it.
-template <bool CULL, int PIX, int WARPS>
-__device__ __forceinline__ bool load_entry(const Warp<PIX> &s, int idx,
+template <bool CULL, int PIX, int WIDTH, int WARPS>
+__device__ __forceinline__ bool load_entry(const Warp<PIX, WIDTH> &s, int idx,
                                            const int32_t *flatten_ids,
                                            const float *payload, int ld,
                                            Slots<WARPS> &sl) {
@@ -60,7 +61,7 @@ __device__ __forceinline__ bool load_entry(const Warp<PIX> &s, int idx,
                 : true;
 }
 
-template <bool CULL, int PIX>
+template <bool CULL, int PIX, int WIDTH>
 __global__ void __launch_bounds__(256 / PIX)
     raster_fwd_kernel(int C, int n_isects, const float *__restrict__ payload, int ld,
                       const float *__restrict__ y0s, const float *__restrict__ bgs,
@@ -69,9 +70,9 @@ __global__ void __launch_bounds__(256 / PIX)
                       const int32_t *__restrict__ flatten_ids,
                       float *__restrict__ out_rgb, float *__restrict__ out_T,
                       int32_t *__restrict__ out_last) {
-    constexpr int WARPS = Warp<PIX>::WARPS;
+    constexpr int WARPS = Warp<PIX, WIDTH>::WARPS;
     __shared__ Slots<WARPS> sl;
-    const Warp<PIX> s(C, n_isects, y0s, masks, tile_w, tile_h, offsets);
+    const Warp<PIX, WIDTH> s(C, n_isects, y0s, masks, tile_w, tile_h, offsets);
     const int w = s.w;
 
     float T[PIX], r[PIX], g[PIX], b[PIX], py[PIX];
@@ -83,7 +84,7 @@ __global__ void __launch_bounds__(256 / PIX)
         r[p] = g[p] = b[p] = 0.f;
         last[p] = -1;
         py[p] = s.row(p) + 0.5f + s.y0;
-        done[p] = !s.active || s.row(p) >= H || s.x0 + (s.lane & 7) >= W;
+        done[p] = !s.active || s.row(p) >= H || s.col() >= W;
     }
     auto all_done = [&]() {
         bool d = true;
@@ -133,7 +134,7 @@ __global__ void __launch_bounds__(256 / PIX)
         }
         __syncwarp();
     }
-    const int j = s.x0 + (s.lane & 7);
+    const int j = s.col();
 #pragma unroll
     for (int p = 0; p < PIX; ++p) {
         const int i = s.row(p);
@@ -155,7 +156,7 @@ __global__ void __launch_bounds__(256 / PIX)
     }
 }
 
-template <bool CULL, bool BG, int PIX>
+template <bool CULL, bool BG, int PIX, int WIDTH>
 __global__ void __launch_bounds__(256 / PIX)
     raster_bwd_kernel(int C, int n_isects, const float *__restrict__ payload, int ld,
                       const float *__restrict__ y0s, const float *__restrict__ bgs,
@@ -166,9 +167,9 @@ __global__ void __launch_bounds__(256 / PIX)
                       const int32_t *__restrict__ in_last,
                       const float *__restrict__ v_rgb,
                       float *__restrict__ v_payload) {
-    constexpr int WARPS = Warp<PIX>::WARPS;
+    constexpr int WARPS = Warp<PIX, WIDTH>::WARPS;
     __shared__ Slots<WARPS> sl;
-    const Warp<PIX> s(C, n_isects, y0s, masks, tile_w, tile_h, offsets);
+    const Warp<PIX, WIDTH> s(C, n_isects, y0s, masks, tile_w, tile_h, offsets);
     if (!s.active)
         return;
     const int w = s.w;
@@ -179,7 +180,7 @@ __global__ void __launch_bounds__(256 / PIX)
     float buf_r[PIX], buf_g[PIX], buf_b[PIX];
     int bin_final[PIX];
     int warp_last = -1;
-    const int j = s.x0 + (s.lane & 7);
+    const int j = s.col();
 #pragma unroll
     for (int p = 0; p < PIX; ++p) {
         const int i = s.row(p);
@@ -285,6 +286,38 @@ __global__ void __launch_bounds__(256 / PIX)
     }
 }
 
+// Kernels by shape (pixels per lane, rect width); nullptr if the rects don't
+// tile the 16x16 tile.
+#define SHAPES(K)                                                              \
+    switch (pix * 100 + rect_w) {                                              \
+    case 104: return K(1, 4);                                                  \
+    case 108: return K(1, 8);                                                  \
+    case 116: return K(1, 16);                                                 \
+    case 204: return K(2, 4);                                                  \
+    case 208: return K(2, 8);                                                  \
+    case 216: return K(2, 16);                                                 \
+    case 408: return K(4, 8);                                                  \
+    case 416: return K(4, 16);                                                 \
+    }                                                                          \
+    return nullptr;
+
+template <bool CULL>
+auto fwd_kernel(int64_t pix, int64_t rect_w)
+    -> decltype(&raster_fwd_kernel<CULL, 1, 8>) {
+#define K(P, R) raster_fwd_kernel<CULL, P, R>
+    SHAPES(K)
+#undef K
+}
+
+template <bool CULL, bool BG>
+auto bwd_kernel(int64_t pix, int64_t rect_w)
+    -> decltype(&raster_bwd_kernel<CULL, BG, 1, 8>) {
+#define K(P, R) raster_bwd_kernel<CULL, BG, P, R>
+    SHAPES(K)
+#undef K
+}
+#undef SHAPES
+
 struct Dims {
     int C, tile_h, tile_w, n_isects;
 };
@@ -292,15 +325,13 @@ struct Dims {
 Dims check_inputs(const torch::Tensor &payload, const torch::Tensor &y0s,
                   const c10::optional<torch::Tensor> &bgs,
                   const c10::optional<torch::Tensor> &masks,
-                  const torch::Tensor &offsets, const torch::Tensor &flatten_ids,
-                  int64_t pix) {
+                  const torch::Tensor &offsets, const torch::Tensor &flatten_ids) {
     CHECK_INPUT(payload);
     CHECK_INPUT(y0s);
     CHECK_INPUT(offsets);
     CHECK_INPUT(flatten_ids);
     TORCH_CHECK(payload.dim() == 2 && payload.size(1) >= NP, "payload must be [P, >= 9]");
     TORCH_CHECK(offsets.dim() == 3, "offsets must be [C, tile_h, tile_w]");
-    TORCH_CHECK(pix == 1 || pix == 2 || pix == 4, "pixels per thread must be 1, 2 or 4");
     if (bgs.has_value())
         CHECK_INPUT(bgs.value());
     if (masks.has_value())
@@ -316,9 +347,11 @@ warp_raster_fwd(const torch::Tensor &payload, const torch::Tensor &y0s,
                 const c10::optional<torch::Tensor> &bgs,
                 const c10::optional<torch::Tensor> &masks, int64_t W, int64_t H,
                 const torch::Tensor &offsets, const torch::Tensor &flatten_ids,
-                bool cull, int64_t pix) {
-    const Dims d = check_inputs(payload, y0s, bgs, masks, offsets, flatten_ids, pix);
+                bool cull, int64_t pix, int64_t rect_w) {
+    const Dims d = check_inputs(payload, y0s, bgs, masks, offsets, flatten_ids);
     TORCH_CHECK(d.tile_h * TILE >= H && d.tile_w * TILE >= W, "tiles must cover the image");
+    auto kernel = cull ? fwd_kernel<true>(pix, rect_w) : fwd_kernel<false>(pix, rect_w);
+    TORCH_CHECK(kernel != nullptr, "no rect of ", pix, " pixels per lane, width ", rect_w);
     const at::cuda::OptionalCUDAGuard guard(device_of(payload));
     auto opts = payload.options();
     auto rgb = torch::empty({d.C, H, W, 3}, opts);
@@ -327,9 +360,6 @@ warp_raster_fwd(const torch::Tensor &payload, const torch::Tensor &y0s,
     if (d.C == 0)
         return {rgb, T, last};
     dim3 grid(d.C, d.tile_h, d.tile_w);
-#define FWD_KERNEL(P) (cull ? raster_fwd_kernel<true, P> : raster_fwd_kernel<false, P>)
-    auto kernel = pix == 4 ? FWD_KERNEL(4) : pix == 2 ? FWD_KERNEL(2) : FWD_KERNEL(1);
-#undef FWD_KERNEL
     kernel<<<grid, 256 / pix, 0, at::cuda::getCurrentCUDAStream()>>>(
         d.C, d.n_isects, payload.data_ptr<float>(), (int)payload.size(1),
         y0s.data_ptr<float>(),
@@ -347,22 +377,22 @@ torch::Tensor warp_raster_bwd(const torch::Tensor &payload, const torch::Tensor 
                               int64_t H, const torch::Tensor &offsets,
                               const torch::Tensor &flatten_ids, const torch::Tensor &T,
                               const torch::Tensor &last, const torch::Tensor &v_rgb,
-                              bool cull, int64_t pix) {
-    const Dims d = check_inputs(payload, y0s, bgs, masks, offsets, flatten_ids, pix);
+                              bool cull, int64_t pix, int64_t rect_w) {
+    const Dims d = check_inputs(payload, y0s, bgs, masks, offsets, flatten_ids);
     CHECK_INPUT(T);
     CHECK_INPUT(last);
     CHECK_INPUT(v_rgb);
+    const bool bg = bgs.has_value();
+    auto kernel = cull ? (bg ? bwd_kernel<true, true>(pix, rect_w)
+                             : bwd_kernel<true, false>(pix, rect_w))
+                       : (bg ? bwd_kernel<false, true>(pix, rect_w)
+                             : bwd_kernel<false, false>(pix, rect_w));
+    TORCH_CHECK(kernel != nullptr, "no rect of ", pix, " pixels per lane, width ", rect_w);
     const at::cuda::OptionalCUDAGuard guard(device_of(payload));
     auto v_payload = torch::zeros_like(payload);
     if (d.C == 0 || d.n_isects == 0)
         return v_payload;
     dim3 grid(d.C, d.tile_h, d.tile_w);
-    const bool bg = bgs.has_value();
-#define BWD_KERNEL(P)                                                          \
-    (cull ? (bg ? raster_bwd_kernel<true, true, P> : raster_bwd_kernel<true, false, P>)  \
-          : (bg ? raster_bwd_kernel<false, true, P> : raster_bwd_kernel<false, false, P>))
-    auto kernel = pix == 4 ? BWD_KERNEL(4) : pix == 2 ? BWD_KERNEL(2) : BWD_KERNEL(1);
-#undef BWD_KERNEL
     kernel<<<grid, 256 / pix, 0, at::cuda::getCurrentCUDAStream()>>>(
         d.C, d.n_isects, payload.data_ptr<float>(), (int)payload.size(1),
         y0s.data_ptr<float>(),

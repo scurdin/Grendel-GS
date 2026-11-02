@@ -1,5 +1,5 @@
 // Device helpers shared by the rasterizers of the fast backend (raster.cu,
-// raster_yang.cu): the per-rect ellipse cull, a warp's 8x(4 PIX) pixel rect,
+// raster_yang.cu): the per-rect ellipse cull, a warp's pixel rect,
 // the per-pixel sigma with pinned roundings, and the two-Gaussian
 // reduce-scatter of gradients.
 
@@ -54,10 +54,16 @@ __device__ __forceinline__ bool touches_rect(float gx, float gy, float a, float 
     return gx + xmin <= rx1 + PX_MARGIN && gx + xmax >= rx0 - PX_MARGIN;
 }
 
-// A warp's place in its tile and the tile's list range. Lane l has pixels
-// (x0 + l % 8, yb + l / 8 + 4 p), p < PIX.
-template <int PIX> struct Warp {
+// A warp's place in its tile and the tile's list range. The warp owns a
+// WIDTH x (32 PIX / WIDTH) pixel rect; lane l has pixels
+// (x0 + l % WIDTH, yb + l / WIDTH + (32 / WIDTH) p), p < PIX. The tile's
+// 8 / PIX warps fill it TILE / WIDTH across, then down.
+template <int PIX, int WIDTH = 8> struct Warp {
     static constexpr int WARPS = 8 / PIX;
+    static constexpr int ROWS = 32 / WIDTH; // rows per pixel step
+    static constexpr int ACROSS = TILE / WIDTH;
+    static_assert(TILE % WIDTH == 0 && WARPS % ACROSS == 0, "rects must tile the tile");
+    // unsigned: powers of two become masks and shifts, as signed % and / don't
     int cam, lane, w, start, end, x0, yb;
     bool active;
     float y0, px, rx0, rx1, ry0, ry1;
@@ -69,19 +75,22 @@ template <int PIX> struct Warp {
         const int tile = (cam * tile_h + blockIdx.y) * tile_w + blockIdx.z;
         lane = threadIdx.x & 31;
         w = threadIdx.x >> 5;
-        x0 = blockIdx.z * TILE + (w & 1) * 8;
-        yb = blockIdx.y * TILE + (w >> 1) * 4 * PIX;
+        x0 = blockIdx.z * TILE + ((unsigned)w % ACROSS) * WIDTH;
+        yb = blockIdx.y * TILE + ((unsigned)w / ACROSS) * ROWS * PIX;
         active = masks == nullptr || masks[tile];
         y0 = y0s[cam];
-        px = x0 + (lane & 7) + 0.5f;
+        px = col() + 0.5f;
         rx0 = x0 + 0.5f;
-        rx1 = x0 + 7.5f;
+        rx1 = x0 + (WIDTH - 0.5f); // one float add, as x0 + 7.5f: 32 not 40 registers
         ry0 = yb + 0.5f + y0;
-        ry1 = yb + 4 * PIX - 0.5f + y0;
+        ry1 = yb + ROWS * PIX - 0.5f + y0;
         start = offsets[tile];
         end = tile == C * tile_h * tile_w - 1 ? n_isects : offsets[tile + 1];
     }
-    __device__ __forceinline__ int row(int p) const { return yb + (lane >> 3) + 4 * p; }
+    __device__ __forceinline__ int col() const { return x0 + (unsigned)lane % WIDTH; }
+    __device__ __forceinline__ int row(int p) const {
+        return yb + (unsigned)lane / WIDTH + ROWS * p;
+    }
 };
 
 // 0.5 (a dx^2 + c dy^2) + b dx dy with the roundings of gsplat's compiled
