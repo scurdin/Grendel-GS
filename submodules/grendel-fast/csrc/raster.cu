@@ -4,8 +4,8 @@
 // and so the same image as gsplat's rasterize_to_pixels; the work is
 // organised differently:
 //
-// 1. Each warp of a tile owns an 8x(4 PIX) pixel rect, PIX pixels per lane
-//    (rows y and y + 4), and walks the tile's list on its own, 32 entries at a
+// 1. Each warp of a tile owns an 8x(4 PIX) pixel rect, PIX = 1, 2 or 4
+//    pixels per lane (rows y, y + 4, ...), and walks the tile's list on its own, 32 entries at a
 //    time: every lane loads one entry and tests its alpha = 1/255 ellipse
 //    against the warp's rect (exact x-range over the rect's rows, as tiles.cu
 //    does for tiles). One ballot gives the entries the warp has to look at;
@@ -300,7 +300,7 @@ Dims check_inputs(const torch::Tensor &payload, const torch::Tensor &y0s,
     CHECK_INPUT(flatten_ids);
     TORCH_CHECK(payload.dim() == 2 && payload.size(1) >= NP, "payload must be [P, >= 9]");
     TORCH_CHECK(offsets.dim() == 3, "offsets must be [C, tile_h, tile_w]");
-    TORCH_CHECK(pix == 1 || pix == 2, "pixels per thread must be 1 or 2");
+    TORCH_CHECK(pix == 1 || pix == 2 || pix == 4, "pixels per thread must be 1, 2 or 4");
     if (bgs.has_value())
         CHECK_INPUT(bgs.value());
     if (masks.has_value())
@@ -327,8 +327,9 @@ warp_raster_fwd(const torch::Tensor &payload, const torch::Tensor &y0s,
     if (d.C == 0)
         return {rgb, T, last};
     dim3 grid(d.C, d.tile_h, d.tile_w);
-    auto kernel = pix == 2 ? (cull ? raster_fwd_kernel<true, 2> : raster_fwd_kernel<false, 2>)
-                           : (cull ? raster_fwd_kernel<true, 1> : raster_fwd_kernel<false, 1>);
+#define FWD_KERNEL(P) (cull ? raster_fwd_kernel<true, P> : raster_fwd_kernel<false, P>)
+    auto kernel = pix == 4 ? FWD_KERNEL(4) : pix == 2 ? FWD_KERNEL(2) : FWD_KERNEL(1);
+#undef FWD_KERNEL
     kernel<<<grid, 256 / pix, 0, at::cuda::getCurrentCUDAStream()>>>(
         d.C, d.n_isects, payload.data_ptr<float>(), (int)payload.size(1),
         y0s.data_ptr<float>(),
@@ -360,7 +361,7 @@ torch::Tensor warp_raster_bwd(const torch::Tensor &payload, const torch::Tensor 
 #define BWD_KERNEL(P)                                                          \
     (cull ? (bg ? raster_bwd_kernel<true, true, P> : raster_bwd_kernel<true, false, P>)  \
           : (bg ? raster_bwd_kernel<false, true, P> : raster_bwd_kernel<false, false, P>))
-    auto kernel = pix == 2 ? BWD_KERNEL(2) : BWD_KERNEL(1);
+    auto kernel = pix == 4 ? BWD_KERNEL(4) : pix == 2 ? BWD_KERNEL(2) : BWD_KERNEL(1);
 #undef BWD_KERNEL
     kernel<<<grid, 256 / pix, 0, at::cuda::getCurrentCUDAStream()>>>(
         d.C, d.n_isects, payload.data_ptr<float>(), (int)payload.size(1),

@@ -17,6 +17,7 @@
 #   truckdump  T&T Truck, 4 GPUs, bsz 4, --budget 1.5e6, 30k images (as
 #          e2e_raster_truck.sbatch); saves rank 0's inputs of training calls
 #          7400 and 7401 (of 7500) to $DUMP_TRUCK
+#   playdump  DB Playroom (1264x832), as truckdump, to $DUMP_PLAY
 #   build  rebuild submodules/grendel-fast
 #   bench  profiling/bench_raster.py on the dumps (Rubble, and Truck if
 #          dumped): images and gradients of each kernel against gsplat's, and
@@ -26,6 +27,12 @@
 #          1-16 times (BENCH_COPIES); ncu --set full on both at 1 and 8 copies
 #   ncu    ncu --set full on the forward and backward of warp1, warp2, yang,
 #          yang pair, yang ell pair (bench_raster.py untimed), first Rubble dump
+#   pixsweep  pixels per thread 1, 2, 4 (warp1, warp2, warp4), 10 interleaved
+#          rounds with 95% intervals: Truck and Playroom dumps copied 1-32
+#          times, Rubble's first band, Rubble's dumps
+#   pixncu  ncu --set full (+ global reductions) on warp1, warp2, warp4: Truck
+#          and Playroom at 1 and 16 copies, Rubble's first band, Rubble;
+#          summarized by profiling/ncu_summary.py
 # e.g. `sbatch --export=ALL,PHASES="build bench" bench_raster.sbatch`
 
 set -euxo pipefail
@@ -36,10 +43,12 @@ export START=150001
 export DUMP=/capstor/scratch/cscs/scurdin/output/raster_dump
 export DUMP_TRUCK=/capstor/scratch/cscs/scurdin/output/raster_dump_truck
 export TRUCK=/capstor/scratch/cscs/scurdin/data/tandt/truck
+export DUMP_PLAY=/capstor/scratch/cscs/scurdin/output/raster_dump_playroom
+export PLAYROOM=/capstor/scratch/cscs/scurdin/data/db/playroom
 export OUT=/capstor/scratch/cscs/scurdin/output/bench_raster_$SLURM_JOB_ID
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export PHASES=${PHASES:-bench}
-mkdir -p $OUT $DUMP $DUMP_TRUCK
+mkdir -p $OUT $DUMP $DUMP_TRUCK $DUMP_PLAY
 
 srun -u bash <<'EOF'
     set -uxo pipefail
@@ -69,6 +78,18 @@ srun -u bash <<'EOF'
         echo "truckdump_exit $?"
         rm -rf $OUT/truckdump/point_cloud
         ls -la $DUMP_TRUCK
+    fi
+    if [[ " $PHASES " == *" playdump "* ]]; then
+        echo "=== playdump $(date)"
+        FAST_DUMP_DIR=$DUMP_PLAY FAST_DUMP_CALLS=7400,7401 \
+        python -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=4 \
+            train.py -s $PLAYROOM --backend fast --budget 1500000 --bsz 4 --iterations 30000 \
+            --eval --log_interval 250 --test_iterations 30000 \
+            --model_path $OUT/playdump < /dev/null
+        echo "playdump_exit $?"
+        grep -h "Evaluating test" $OUT/playdump/python_ws=4_rk=0.log | tail -1
+        rm -rf $OUT/playdump/point_cloud
+        ls -la $DUMP_PLAY
     fi
     if [[ " $PHASES " == *" build "* ]]; then
         echo "=== build $(date)"
@@ -116,5 +137,40 @@ srun -u bash <<'EOF'
             python profiling/bench_raster.py $DUMP/raster_rk0_call30.pt < /dev/null > $OUT/ncu.log 2>&1
         echo "ncu_exit $?"
         ncu --import $OUT/raster_ncu.ncu-rep --page details --csv > $OUT/raster_ncu_details.csv || true
+    fi
+    PIX="warp1,warp2,warp4"
+    if [[ " $PHASES " == *" pixsweep "* ]]; then
+        echo "=== pixsweep $(date)"
+        for D in $DUMP_TRUCK $DUMP_PLAY; do
+            BENCH_ONLY=$PIX BENCH_COPIES=1,2,4,8,16,32 BENCH_ROUNDS=10 CUDA_VISIBLE_DEVICES=0 \
+                python profiling/bench_raster.py $D/raster_rk0_call*.pt < /dev/null
+            echo "pixsweep_exit $?"
+        done
+        for BANDS in 1 ""; do
+            BENCH_BANDS=$BANDS BENCH_ONLY=$PIX BENCH_ROUNDS=10 CUDA_VISIBLE_DEVICES=0 \
+                python profiling/bench_raster.py $DUMP/raster_rk0_call*.pt < /dev/null
+            echo "pixsweep_rubble${BANDS}_exit $?"
+        done
+    fi
+    if [[ " $PHASES " == *" pixncu "* ]]; then
+        echo "=== pixncu $(date)"
+        TORCH_LIB=$(python -c "import os, torch; print(os.path.join(os.path.dirname(torch.__file__), 'lib'))")
+        # name, dump, copies, bands (0 for all)
+        for SPEC in "truck $DUMP_TRUCK/raster_rk0_call7400.pt 1,16 0" \
+                    "playroom $DUMP_PLAY/raster_rk0_call7400.pt 1,16 0" \
+                    "rubble1 $DUMP/raster_rk0_call30.pt 1 1" \
+                    "rubble $DUMP/raster_rk0_call30.pt 1 0"; do
+            set -- $SPEC
+            BANDS=$4; [[ $BANDS == 0 ]] && BANDS=""
+            BENCH_ONLY=$PIX BENCH_COPIES=$3 BENCH_BANDS=$BANDS BENCH_NOTIME=1 \
+            CUDA_VISIBLE_DEVICES=0 ncu --set full --import-source yes \
+                --metrics sm__cycles_active.min,sm__cycles_active.max,sm__cycles_active.avg,sm__sass_inst_executed_op_global_red.sum \
+                -k regex:'raster_(fwd|bwd)_kernel' \
+                -f -o $OUT/pix_$1 env LD_LIBRARY_PATH=$TORCH_LIB:$LD_LIBRARY_PATH \
+                python profiling/bench_raster.py $2 < /dev/null > $OUT/pix_$1.log 2>&1
+            echo "pixncu_$1_exit $?"
+            ncu --import $OUT/pix_$1.ncu-rep --page raw --csv > $OUT/pix_$1_raw.csv || true
+            python profiling/ncu_summary.py $OUT/pix_$1_raw.csv
+        done
     fi
 EOF

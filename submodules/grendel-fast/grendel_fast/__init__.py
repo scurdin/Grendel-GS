@@ -145,7 +145,7 @@ def rasterize_warp(payload, y0s, width, height, offsets, flatten_ids, background
     columns are ignored and get zero gradients), means in
     image coordinates; row i of camera c's band is image row i + y0s[c].
     Returns rgb [C, H, W, 3] and the final transmittance [C, H, W]; gradients
-    flow to payload only. pix: pixels per thread (1 or 2) of the forward, pix_bwd
+    flow to payload only. pix: pixels per thread (1, 2 or 4) of the forward, pix_bwd
     of the backward (default pix); the two share only per-pixel outputs, so any
     pair gives the same image and gradients."""
     return _RasterWarp.apply(
