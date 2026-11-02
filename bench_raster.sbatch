@@ -34,7 +34,8 @@
 #          and Playroom at 1 and 16 copies, Rubble's first band, Rubble;
 #          summarized by profiling/ncu_summary.py
 #   pixsweep and pixncu take other variants from PIX_VARIANTS, e.g. the rect
-#          shapes "warp1w4,warp1,warp1w16,warp2w4,warp2,warp2w16,warp4,warp4w16"
+#          shapes "warp1w4,warp1,warp1w16,warp2w4,warp2,warp2w16,warp4,warp4w16";
+#          export it in the shell, since sbatch --export splits at commas
 # e.g. `sbatch --export=ALL,PHASES="build bench" bench_raster.sbatch`
 
 set -euxo pipefail
