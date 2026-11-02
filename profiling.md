@@ -1003,6 +1003,31 @@ forward render 1.3-1.4 to 1.1-1.2 ms). Against gsplat's rasterizer (61.0 /
 60.5 s, job 5186415) the warp rasterizer now gives 1.22x on Truck instead of
 1.15x.
 
+#### Batch size instead of copies (job 5236952)
+
+Does a larger bsz fill the tail like band copies, so that 2 pixels per lane
+win? Truck end to end, 4 GPUs, 30k images, `--budget 1.5e6`, 2 runs each
+(`e2e_raster_truck.sbatch` RUNS="warp warp_b16 warp2_b16 warp_b32
+warp2_b32" REPS=2, commit 79d38ca):
+
+| bsz (images / GPU) | auto: s, test PSNR | 2 + 2: s, test PSNR | fwd render ms, auto / 2 + 2 |
+|---|---|---|---|
+| 4 (1) | 50.3 / 50.8, 24.99 / 24.95 | | 1.2 |
+| 16 (4) | 22.1 / 22.2, 24.82 / 24.93 | 22.5 / 22.7, 24.86 / 24.90 | 2.1-2.2 / 2.3-2.4 |
+| 32 (8) | 17.8 / 17.7, 24.49 / 24.54 | 18.1 / 18.0, 24.62 / 24.54 | 3.6 / 3.8 |
+
+- At bsz 16 and 32 auto is 1 + 2, so only the forward differs. 1 pixel
+  per lane still wins it, as in the copy table (crossover 12-16 copies).
+  Always 2 is 1.02x slower end to end.
+- bsz 16 is 2.3x faster, bsz 32 2.8x. Raster fwd + bwd per image (rank 0,
+  after densification) drops only 0.75 to 0.41 to 0.35 ms: most of the gain
+  is per-step cost (all-to-all, preprocess, Adam, strategies) spread over
+  more images.
+- Quality: bsz 16 -0.1 dB test (within Truck run-to-run spread), bsz 32
+  -0.45 dB, with higher train PSNR (26.2-26.6 against 25.9-26.1). 30k
+  images at bsz 32 are 938 optimizer steps; sqrt lr scaling does not
+  compensate on this scene.
+
 Per step, Rubble 31.9M, 4 GPUs, bsz 16 (`ablate_fast.sbatch`, job 5215575;
 F10 with the rasterizer swapped):
 
