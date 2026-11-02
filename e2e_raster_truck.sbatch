@@ -16,6 +16,7 @@
 # each, on the same node: gsplat (--fast_raster gsplat), warp (the warp
 # rasterizer, default --fast_raster_pix auto: 1 pixel per thread on Truck),
 # warp2 (2 pixels per thread; "warp" before --fast_raster_pix, job 5186415).
+# A suffix _bN sets --bsz N (default 4), e.g. RUNS="warp warp_b16 warp2_b16".
 # Rubble counterpart: e2e_raster.sbatch.
 # Set SRC to a worktree of the commit to run.
 
@@ -34,8 +35,10 @@ srun -u bash <<'EOF'
     . $VENV/bin/activate
     cd $SRC
     for REP in $(seq $REPS); do
-        for RAST in $RUNS; do
-            RUN=${RAST}_$REP
+        for SPEC in $RUNS; do
+            RAST=${SPEC%_b*} BSZ=4
+            [[ $SPEC == *_b* ]] && BSZ=${SPEC##*_b}
+            RUN=${SPEC}_$REP
             case $RAST in
                 gsplat) ARGS="--fast_raster gsplat" ;;
                 warp) ARGS="--fast_raster warp" ;;
@@ -44,7 +47,7 @@ srun -u bash <<'EOF'
             echo "=== $RUN $(date)"
             python -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=4 \
                 train.py -s $TRUCK --backend fast $ARGS --budget $BUDGET \
-                --bsz 4 --iterations 30000 --eval --log_interval 250 \
+                --bsz $BSZ --iterations 30000 --eval --log_interval 250 \
                 --test_iterations 7000 15000 30000 --save_iterations 30000 \
                 --enable_timer --end2end_time --model_path $OUT/$RUN < /dev/null
             echo "${RUN}_exit $?"
