@@ -75,6 +75,10 @@ class AuxiliaryParams(ParamGroup):
         self.log_folder = "/tmp/gaussian_splatting"
         self.log_interval = 250
         self.llffhold = 8
+        self.seed = 0  # RNG seed (init, camera order); vary for repeated runs
+        # score every test view at each evaluation (last batch padded) instead
+        # of a random multiple-of-bsz subset (16 of Rubble's 21 at bsz 16)
+        self.eval_all_test_views = False
         self.backend = "default" # "default", "gsplat", "fast"
         super().__init__(parser, "Loading Parameters", sentinel)
 

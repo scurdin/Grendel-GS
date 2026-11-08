@@ -65,7 +65,7 @@ if __name__ == "__main__":
             json.dump(vars(args), f)
 
     # Initialize system state (RNG)
-    safe_state(args.quiet)
+    safe_state(args.quiet, args.seed)
     torch.autograd.set_detect_anomaly(args.detect_anomaly)
 
     # Initialize log file and print all args

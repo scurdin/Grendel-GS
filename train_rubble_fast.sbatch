@@ -23,6 +23,8 @@
 #                   of a commit, so later edits don't reach a queued job
 #   EXTRA_ARGS      more train.py arguments
 #   NAME            suffix of the output directory (several runs in one job)
+#   DENSIFY_UNTIL, GRAD, PDENSE  densification stop and thresholds (default
+#                   EXP 7: 50000, 0.0001, 0.002; paper_rubble.sbatch sets them)
 # e.g. `sbatch --export=ALL,MODE=budget,BUDGET=32000000 train_rubble_fast.sbatch`
 
 set -euxo pipefail
@@ -33,6 +35,7 @@ export BUDGET=${BUDGET:-32000000}
 export ITERS=${ITERS:-200000}
 export SCHEDULE=${SCHEDULE:-linear}
 export SRC=${SRC:-$HOME/Grendel-GS} EXTRA_ARGS=${EXTRA_ARGS:-}
+export DENSIFY_UNTIL=${DENSIFY_UNTIL:-50000} GRAD=${GRAD:-0.0001} PDENSE=${PDENSE:-0.002}
 git -C $SRC log -1 --format="commit %h %s" || true
 TAG=$MODE; [ $MODE = budget ] && TAG=budget$((BUDGET / 1000000))M_$SCHEDULE
 [ $ITERS != 200000 ] && TAG=${TAG}_$((ITERS / 1000))k
@@ -47,7 +50,7 @@ srun -u bash <<'EOF'
     python -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=4 \
         train.py -s $DATA --model_path $OUT --backend fast $EXTRA \
         --llffhold 83 --eval --bsz 16 --iterations $ITERS \
-        --densify_until_iter 50000 --densify_grad_threshold 0.0001 --percent_dense 0.002 \
+        --densify_until_iter $DENSIFY_UNTIL --densify_grad_threshold $GRAD --percent_dense $PDENSE \
         --opacity_reset_interval 9000 --lr_scale_mode sqrt \
         --log_interval 1000 \
         --test_iterations $(for i in 7000 15000 30000 50000 100000 150000 $ITERS; do [ $i -le $ITERS ] && echo -n "$i "; done) \

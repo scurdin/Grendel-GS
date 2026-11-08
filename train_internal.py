@@ -465,14 +465,17 @@ def training_report(
                 l1_test = torch.scalar_tensor(0.0, device="cuda")
                 psnr_test = torch.scalar_tensor(0.0, device="cuda")
 
+                # all views: the last batch is padded with other views, which
+                # are rendered but not counted (idx + camera_id check below)
+                pad = args.eval_all_test_views and config["name"] == "test"
                 # TODO: if not divisible by world size
-                num_cameras = config["num_cameras"] // args.bsz * args.bsz
+                num_cameras = config["num_cameras"] if pad else config["num_cameras"] // args.bsz * args.bsz
                 eval_dataset = SceneDataset(config["cameras"])
                 strategy_history = DivisionStrategyHistoryFinal(
                     eval_dataset, utils.DEFAULT_GROUP.size(), utils.DEFAULT_GROUP.rank()
                 )
                 for idx in range(1, num_cameras + 1, args.bsz):
-                    num_camera_to_load = min(args.bsz, num_cameras - idx + 1)
+                    num_camera_to_load = args.bsz if pad else min(args.bsz, num_cameras - idx + 1)
                     if args.local_sampling:
                         # TODO: if not divisible by world size
                         batched_cameras_idx = eval_dataset.get_batched_cameras_idx(
@@ -568,14 +571,15 @@ def training_report(
                         gt_camera.original_image = None
                 psnr_test /= num_cameras
                 l1_test /= num_cameras
+                views = " ({} views)".format(num_cameras) if pad else ""
                 utils.print_rank_0(
-                    "\n[ITER {}] Evaluating {}: L1 {} PSNR {}".format(
-                        iteration, config["name"], l1_test, psnr_test
+                    "\n[ITER {}] Evaluating {}: L1 {} PSNR {}{}".format(
+                        iteration, config["name"], l1_test, psnr_test, views
                     )
                 )
                 log_file.write(
-                    "[ITER {}] Evaluating {}: L1 {} PSNR {}\n".format(
-                        iteration, config["name"], l1_test, psnr_test
+                    "[ITER {}] Evaluating {}: L1 {} PSNR {}{}\n".format(
+                        iteration, config["name"], l1_test, psnr_test, views
                     )
                 )
 
