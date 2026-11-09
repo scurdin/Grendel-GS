@@ -43,7 +43,15 @@ PAPER = {
 # hardest views (+0.55-0.85 dB against all 21; eval_ply.sbatch, job 5303581)
 GRENDEL_1N = (31890301, 27.50, 237.0)  # default backend, 1 node, job 4950985
 GRENDEL_4N = (31985136, 27.71)         # default backend, 4 nodes, job 4950519
+# the same 1-node run at 150k images (its last surviving checkpoint) re-scored
+# on all 21 views (eval_ply.sbatch, job 5303996); in-training it reported 26.34
+GRENDEL_1N_150K = (31890301, 26.15)
 # (Table 10's 51 min on 4 A100 is Rubble downsampled 4x, Section 5.3: not comparable)
+# Table 7: steady-state throughput (images/s) on a converged 35M model, A100;
+# best batch size per GPU count. 200k images at that rate is an upper bound
+# on a full run (densification runs at lower counts). No end-to-end 4K times.
+PAPER_TABLE7_N = 35e6
+PAPER_TABLE7 = [("4 GPUs, bsz 4", 7.28), ("16 GPUs, bsz 4", 25.18), ("32 GPUs, bsz 64", 38.03)]
 
 RUN_RE = re.compile(r"rubble_fast_(threshold|budget\w*?)_paper_exp(\d)_s(\d+)_(\d+)$")
 
@@ -159,7 +167,7 @@ def plot(summary, runs, out):
         "axes.spines.right": False, "axes.grid": True, "grid.color": GRID,
         "grid.linewidth": 0.6, "legend.frameon": False,
     })
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.5, 3.8), layout="constrained")
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.5, 4.4), layout="constrained")
 
     px = np.array([v[0] for v in PAPER.values()]) / 1e6
     py = np.array([v[1] for v in PAPER.values()])
@@ -189,21 +197,30 @@ def plot(summary, runs, out):
     ax1.scatter([GRENDEL_1N[0] / 1e6, GRENDEL_4N[0] / 1e6], [GRENDEL_1N[1], GRENDEL_4N[1]],
                 marker="^", s=40, facecolors="none", edgecolors=REF_C, linewidths=1.5,
                 label="default Grendel, EXP 7 (biased 16-view eval)", zorder=3)
+    ax1.scatter([GRENDEL_1N_150K[0] / 1e6], [GRENDEL_1N_150K[1]], marker="^", s=40, color=REF_C,
+                label="default Grendel, EXP 7 at 150k images (all 21 views)", zorder=3)
     ax1.set_xlabel("Gaussians (millions)")
     ax1.set_ylabel("Test PSNR (dB)")
     ax1.set_title("Quality", loc="left", color=INK)
     ax1.legend(loc="lower right", fontsize=7.5)
 
     ax2.scatter([GRENDEL_1N[0] / 1e6], [GRENDEL_1N[2]], marker="^", s=40, facecolors="none",
-                edgecolors=REF_C, linewidths=1.5, label="default Grendel, 1 node (EXP 7)")
+                edgecolors=REF_C, linewidths=1.5, label="default Grendel, 1 node (4 GH200), EXP 7, measured")
+    tx = [PAPER_TABLE7_N / 1e6] * len(PAPER_TABLE7)
+    ty = [200e3 / rate / 60 for _, rate in PAPER_TABLE7]
+    ax2.scatter(tx, ty, marker="o", s=40, facecolors="none", edgecolors=PAPER_C, linewidths=1.5,
+                label="Grendel paper, A100: 200k images at Table 7 rate (35M)")
+    for (cfg, _), y in zip(PAPER_TABLE7, ty):
+        ax2.annotate(cfg, (tx[0], y), xytext=(-6, 0), textcoords="offset points",
+                     ha="right", va="center", fontsize=7, color=MUTED)
     ax2.set_yscale("log")
-    ax2.set_yticks([10, 20, 50, 100, 200])
+    ax2.set_yticks([10, 20, 50, 100, 200, 500])
     ax2.yaxis.set_major_formatter(matplotlib.ticker.ScalarFormatter())
     ax2.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
     ax2.set_xlabel("Gaussians (millions)")
     ax2.set_ylabel("Training time, 200k images (min, log)")
     ax2.set_title("Training time", loc="left", color=INK)
-    ax2.legend(loc="upper left", fontsize=7.5)
+    ax2.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), fontsize=7.5)
     for ext in ("png", "pdf"):
         fig.savefig(os.path.join(out, f"paper_rubble.{ext}"), dpi=200)
     print("wrote", os.path.join(out, "paper_rubble.png"))
