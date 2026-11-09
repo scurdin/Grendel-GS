@@ -38,14 +38,11 @@ PAPER = {
     4: (11168630, 26.28), 5: (15754744, 26.61), 6: (21177774, 26.91),
     7: (30474202, 27.06), 8: (40397406, 27.28),
 }
-# References at EXP 7 (insights.md). In-training eval on 16 of 21 test views;
-# with seed 0 every run drew the same 16, which excludes three of the four
-# hardest views (+0.55-0.85 dB against all 21; eval_ply.sbatch, job 5303581)
-GRENDEL_1N = (31890301, 27.50, 237.0)  # default backend, 1 node, job 4950985
-GRENDEL_4N = (31985136, 27.71)         # default backend, 4 nodes, job 4950519
-# the same 1-node run at 150k images (its last surviving checkpoint) re-scored
-# on all 21 views (eval_ply.sbatch, job 5303996); in-training it reported 26.34
-GRENDEL_1N_150K = (31890301, 26.15)
+# Default Grendel, EXP 7, 1 node (job 4950985): count, training time (min).
+# Its PSNRs are not plotted: the final ones were scored on a biased 16 of 21
+# test views (thesis.md 4.4), and the final model was purged, so it cannot be
+# re-scored (its 150k checkpoint: 26.15 on all 21 views, job 5303996).
+GRENDEL_1N = (31890301, 237.0)
 # (Table 10's 51 min on 4 A100 is Rubble downsampled 4x, Section 5.3: not comparable)
 # Table 7: steady-state throughput (images/s) on a converged 35M model, A100;
 # best batch size per GPU count. 200k images at that rate is an upper bound
@@ -194,17 +191,12 @@ def plot(summary, runs, out):
         ax2.errorbar(n, t, yerr=tci, fmt=fmt, color=c, lw=2, ms=6, capsize=3,
                      label=f"{label}, 1 node (4 GH200)")
 
-    ax1.scatter([GRENDEL_1N[0] / 1e6, GRENDEL_4N[0] / 1e6], [GRENDEL_1N[1], GRENDEL_4N[1]],
-                marker="^", s=40, facecolors="none", edgecolors=REF_C, linewidths=1.5,
-                label="default Grendel, EXP 7 (biased 16-view eval)", zorder=3)
-    ax1.scatter([GRENDEL_1N_150K[0] / 1e6], [GRENDEL_1N_150K[1]], marker="^", s=40, color=REF_C,
-                label="default Grendel, EXP 7 at 150k images (all 21 views)", zorder=3)
     ax1.set_xlabel("Gaussians (millions)")
     ax1.set_ylabel("Test PSNR (dB)")
     ax1.set_title("Quality", loc="left", color=INK)
     ax1.legend(loc="lower right", fontsize=7.5)
 
-    ax2.scatter([GRENDEL_1N[0] / 1e6], [GRENDEL_1N[2]], marker="^", s=40, facecolors="none",
+    ax2.scatter([GRENDEL_1N[0] / 1e6], [GRENDEL_1N[1]], marker="^", s=40, facecolors="none",
                 edgecolors=REF_C, linewidths=1.5, label="default Grendel, 1 node (4 GH200), EXP 7, measured")
     tx = [PAPER_TABLE7_N / 1e6] * len(PAPER_TABLE7)
     ty = [200e3 / rate / 60 for _, rate in PAPER_TABLE7]
