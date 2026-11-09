@@ -136,6 +136,7 @@ def plot(summary, runs, out):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    import matplotlib.ticker
 
     # dataviz reference palette, categorical slots 1-3 (light mode)
     PAPER_C, OURS_C, BUDGET_C, REF_C = "#2a78d6", "#eb6834", "#1baf7a", "#52514e"
@@ -186,10 +187,13 @@ def plot(summary, runs, out):
     ax2.scatter([PAPER[7][0] / 1e6], [PAPER_TIME_EXP7], marker="o", s=40, color=PAPER_C,
                 label="Grendel paper, 4 A100 (Table 10)")
     ax2.set_yscale("log")
+    ax2.set_yticks([10, 20, 50, 100, 200])
+    ax2.yaxis.set_major_formatter(matplotlib.ticker.ScalarFormatter())
+    ax2.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
     ax2.set_xlabel("Gaussians (millions)")
     ax2.set_ylabel("Training time, 200k images (min, log)")
     ax2.set_title("Training time", loc="left", color=INK)
-    ax2.legend(loc="lower right", fontsize=7.5)
+    ax2.legend(loc="upper left", fontsize=7.5)
     for ext in ("png", "pdf"):
         fig.savefig(os.path.join(out, f"paper_rubble.{ext}"), dpi=200)
     print("wrote", os.path.join(out, "paper_rubble.png"))
