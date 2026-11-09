@@ -13,7 +13,8 @@
 # Re-score saved Rubble models (4-rank PLYs at their last iteration) on every
 # test view, one PSNR per view (profiling/eval_ply.py), and the range of the
 # random 16-of-21 subset mean that in-training evaluation used before
-# --eval_all_test_views. RUNS: output directory names under $ROOT.
+# --eval_all_test_views. RUNS: output directory names under $ROOT, or
+# checkpoint folders (RUN/checkpoints/ITER, loaded with --start_checkpoint).
 #   SRC   checkout to run (default ~/Grendel-GS)
 
 set -euxo pipefail
@@ -29,11 +30,16 @@ srun -u bash <<'EOS'
     . $VENV/bin/activate
     cd $SRC
     for RUN in $RUNS; do
-        PLY=$(ls -d $ROOT/$RUN/point_cloud/iteration_* | sort -t_ -k2 -n | tail -1)
-        echo "=== $RUN ($PLY) $(date)"
+        if [[ $RUN == */checkpoints/* ]]; then
+            # a training checkpoint folder (4 ranks), e.g. RUN/checkpoints/149985
+            MODEL="--start_checkpoint $ROOT/$RUN"; NAME=${RUN//\//_}
+        else
+            MODEL="--init_ply_folder $(ls -d $ROOT/$RUN/point_cloud/iteration_* | sort -t_ -k2 -n | tail -1)"; NAME=$RUN
+        fi
+        echo "=== $RUN ($MODEL) $(date)"
         python -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=4 \
             profiling/eval_ply.py -s $DATA --llffhold 83 --eval --bsz 16 --backend fast \
-            --model_path $ROOT/eval_ply/$RUN --init_ply_folder $PLY < /dev/null \
+            --model_path $ROOT/eval_ply/$NAME $MODEL < /dev/null \
             || echo "$RUN failed"
     done
 EOS

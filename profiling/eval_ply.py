@@ -39,15 +39,14 @@ from utils.timer import Timer  # noqa: E402
 
 def main():
     parser = argparse.ArgumentParser()
-    for p in (AuxiliaryParams, ModelParams, OptimizationParams, PipelineParams,
-              DistributionParams, BenchmarkParams, DebugParams):
-        p(parser)
+    groups = [p(parser) for p in (AuxiliaryParams, ModelParams, OptimizationParams,
+              PipelineParams, DistributionParams, BenchmarkParams, DebugParams)]
     epoch_schedule.add_args(parser)
     args = parser.parse_args(sys.argv[1:])
     init_distributed(args)
     init_args(args)
     args = utils.get_args()
-    assert args.backend == "fast" and args.init_ply_folder
+    assert args.backend == "fast" and (args.init_ply_folder or args.start_checkpoint)
     if utils.GLOBAL_RANK == 0:
         os.makedirs(args.model_path, exist_ok=True)
     if utils.WORLD_SIZE > 1:
@@ -61,6 +60,14 @@ def main():
     with torch.no_grad():
         gaussians = GaussianModel(args.sh_degree)
         scene = Scene(args, gaussians)
+        if args.start_checkpoint:
+            # a training checkpoint (chkpnt_ws=*_rk=*.pth) instead of PLYs;
+            # Adam's state is dropped, it is not needed to render
+            model_params, it = utils.load_checkpoint(args)
+            gaussians.restore(model_params[:10] + (None,) + model_params[11:],
+                              groups[2].extract(args))
+            del model_params
+            log_file.write(f"restored {args.start_checkpoint} at iteration {it}\n")
         gaussians.active_sh_degree = gaussians.max_sh_degree
         cams = scene.getTestCameras()
         n, bsz = len(cams), args.bsz
