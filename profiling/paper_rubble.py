@@ -17,7 +17,18 @@ import os
 import re
 
 import numpy as np
-from scipy import stats
+
+# two-sided 95% Student t quantiles (no scipy dependency); df > 30: 1.96-2.04
+T975 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365,
+        8: 2.306, 9: 2.262, 10: 2.228, 11: 2.201, 12: 2.179, 13: 2.160,
+        14: 2.145, 15: 2.131, 16: 2.120, 17: 2.110, 18: 2.101, 19: 2.093,
+        20: 2.086, 24: 2.064, 30: 2.042}
+
+
+def t975(df):
+    if df > 30:
+        return 2.0
+    return T975[min(k for k in T975 if k >= df)]  # next tabulated df: conservative
 
 ROOT = "/capstor/scratch/cscs/scurdin/output"
 
@@ -27,8 +38,9 @@ PAPER = {
     4: (11168630, 26.28), 5: (15754744, 26.61), 6: (21177774, 26.91),
     7: (30474202, 27.06), 8: (40397406, 27.28),
 }
-# References at EXP 7 (insights.md; in-training eval on a random 16 of 21
-# test views, so not the same PSNR estimator as the runs here)
+# References at EXP 7 (insights.md). In-training eval on 16 of 21 test views;
+# with seed 0 every run drew the same 16, which excludes three of the four
+# hardest views (+0.55-0.85 dB against all 21; eval_ply.sbatch, job 5303581)
 GRENDEL_1N = (31890301, 27.50, 237.0)  # default backend, 1 node, job 4950985
 GRENDEL_4N = (31985136, 27.71)         # default backend, 4 nodes, job 4950519
 # (Table 10's 51 min on 4 A100 is Rubble downsampled 4x, Section 5.3: not comparable)
@@ -69,7 +81,7 @@ def ci(x, sd=None, df=None):
         if len(x) < 2:
             return float("nan")
         sd, df = x.std(ddof=1), len(x) - 1
-    return stats.t.ppf(0.975, df) * sd / np.sqrt(len(x))
+    return t975(df) * sd / np.sqrt(len(x))
 
 
 def main():
@@ -176,7 +188,7 @@ def plot(summary, runs, out):
 
     ax1.scatter([GRENDEL_1N[0] / 1e6, GRENDEL_4N[0] / 1e6], [GRENDEL_1N[1], GRENDEL_4N[1]],
                 marker="^", s=40, facecolors="none", edgecolors=REF_C, linewidths=1.5,
-                label="default Grendel, our data (EXP 7, 16 of 21 views)", zorder=3)
+                label="default Grendel, EXP 7 (biased 16-view eval)", zorder=3)
     ax1.set_xlabel("Gaussians (millions)")
     ax1.set_ylabel("Test PSNR (dB)")
     ax1.set_title("Quality", loc="left", color=INK)
