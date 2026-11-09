@@ -611,7 +611,7 @@ class GaussianModel:
                 folder + "/point_cloud_rk" + str(rk) + "_ws" + str(world_size) + ".ply"
             )
             xyz, features_dc, features_extra, opacities, scales, rots = (
-                self.load_raw_ply(one_checkpoint_path)
+                self.load_raw_ply(one_checkpoint_path, split=False)
             )
             catted_xyz.append(xyz)
             catted_features_dc.append(features_dc)
@@ -673,7 +673,7 @@ class GaussianModel:
 
         self.active_sh_degree = self.max_sh_degree
 
-    def load_raw_ply(self, path):
+    def load_raw_ply(self, path, split=True):
         print("Loading ", path)
         plydata = PlyData.read(path)
 
@@ -729,7 +729,9 @@ class GaussianModel:
         # The above computation/memory is replicated on all ranks. Because initialization is small, it's ok.
         # Split the point cloud across the ranks.
 
-        if args.gaussians_distribution and utils.WORLD_SIZE > 1:
+        # split=False: the caller takes this rank's share itself
+        # (distributed_load_ply), so splitting here too would keep 1/WORLD_SIZE^2
+        if split and args.gaussians_distribution and utils.WORLD_SIZE > 1:
             chunk = xyz.shape[0] // utils.WORLD_SIZE + 1
             point_ind_l = chunk * utils.LOCAL_RANK
             point_ind_r = min(chunk * (utils.LOCAL_RANK + 1), xyz.shape[0])

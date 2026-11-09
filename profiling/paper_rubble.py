@@ -31,7 +31,7 @@ PAPER = {
 # test views, so not the same PSNR estimator as the runs here)
 GRENDEL_1N = (31890301, 27.50, 237.0)  # default backend, 1 node, job 4950985
 GRENDEL_4N = (31985136, 27.71)         # default backend, 4 nodes, job 4950519
-PAPER_TIME_EXP7 = 51.0  # Table 10: Grendel, 200k images, 4 A100, minutes
+# (Table 10's 51 min on 4 A100 is Rubble downsampled 4x, Section 5.3: not comparable)
 
 RUN_RE = re.compile(r"rubble_fast_(threshold|budget\w*?)_paper_exp(\d)_s(\d+)_(\d+)$")
 
@@ -184,8 +184,6 @@ def plot(summary, runs, out):
 
     ax2.scatter([GRENDEL_1N[0] / 1e6], [GRENDEL_1N[2]], marker="^", s=40, facecolors="none",
                 edgecolors=REF_C, linewidths=1.5, label="default Grendel, 1 node (EXP 7)")
-    ax2.scatter([PAPER[7][0] / 1e6], [PAPER_TIME_EXP7], marker="o", s=40, color=PAPER_C,
-                label="Grendel paper, 4 A100 (Table 10)")
     ax2.set_yscale("log")
     ax2.set_yticks([10, 20, 50, 100, 200])
     ax2.yaxis.set_major_formatter(matplotlib.ticker.ScalarFormatter())

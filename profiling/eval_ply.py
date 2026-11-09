@@ -89,7 +89,7 @@ def main():
             w.writerows(rows)
         p = torch.tensor([r[2] for r in rows], dtype=torch.float64)
         k = n // bsz * bsz
-        subs = torch.tensor([sum(c) / k for c in itertools.combinations(p.tolist(), k)]) if k < n else p.mean()[None]
+        subs = torch.tensor([sum(c) / k for c in itertools.combinations(p.tolist(), k)], dtype=torch.float64) if k < n else p.mean()[None]
         q = torch.quantile(subs, torch.tensor([0.0, 0.025, 0.5, 0.975, 1.0], dtype=torch.float64))
         msg = (f"all {n} views: PSNR {p.mean():.4f}\n"
                f"{k}-view subsets ({len(subs)}): min {q[0]:.4f} 2.5% {q[1]:.4f} median {q[2]:.4f} "
