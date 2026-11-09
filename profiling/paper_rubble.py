@@ -45,10 +45,11 @@ PAPER = {
 GRENDEL_1N = (31890301, 237.0)
 # (Table 10's 51 min on 4 A100 is Rubble downsampled 4x, Section 5.3: not comparable)
 # Table 7: steady-state throughput (images/s) on a converged 35M model, A100;
-# best batch size per GPU count. 200k images at that rate is an upper bound
+# fastest batch size per GPU count (cells from the v2 HTML table; 16 GPUs at
+# bsz 16, the Table 4 setup: 24.75). 200k images at that rate is an upper bound
 # on a full run (densification runs at lower counts). No end-to-end 4K times.
 PAPER_TABLE7_N = 35e6
-PAPER_TABLE7 = [("4 GPUs, bsz 4", 7.28), ("16 GPUs, bsz 4", 25.18), ("32 GPUs, bsz 64", 38.03)]
+PAPER_TABLE7 = [("4 GPUs, bsz 4", 7.28), ("16 GPUs, bsz 32", 25.18), ("32 GPUs, bsz 32", 39.12)]
 
 RUN_RE = re.compile(r"rubble_fast_(threshold|budget\w*?)_paper_exp(\d)_s(\d+)_(\d+)$")
 
