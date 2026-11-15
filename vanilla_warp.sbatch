@@ -76,7 +76,10 @@ srun -u bash <<'EOF'
             test)
                 cd $SRC_V
                 CUDA_VISIBLE_DEVICES=0 python profiling/test_gsplat_raster.py
-                echo "test_exit $?"
+                RC=$?
+                echo "test_exit $RC"
+                # no timing runs on a wrong rasterizer
+                [ $RC -eq 0 ] || { kill $SMI; exit 1; }
                 continue ;;
             Vg) ARGS="--backend gsplat --gsplat_raster gsplat" ;;
             Vy) ARGS="--backend gsplat --gsplat_raster yang" ;;
