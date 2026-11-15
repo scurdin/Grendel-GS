@@ -26,7 +26,8 @@ per pair), --fast_bounds 3sigma (gsplat's square bounds), --fast_raster_bwd
 lane (with --fast_raster gsplat: per-lane gradient atomics, as 3DGS),
 --fast_ssim fused (per-band fused SSIM, PyTorch L1) or torch (Grendel's
 PyTorch SSIM), --fast_adam foreach (PyTorch's default Adam), --balance
-uniform, --fast_raster_pix 2 (2 pixels per thread on few tiles too).
+uniform, --fast_raster_pix 2 (2 pixels per thread on few tiles too),
+--fast_raster_cull off (warp rasterizer without its per-warp cull).
 """
 
 import math
@@ -354,7 +355,7 @@ def all2all_and_render(pkg, gpuid2tasks, background):
         pix, pix_bwd = raster_pix(args.fast_raster_pix, sum(t[2] - t[1] for t in tasks) * rtiles_w)
         render, _ = grendel_fast.rasterize_warp(
             payload, band_y0, W, tiles_h * TILE, offsets, flatten_ids, backgrounds=bg,
-            masks=masks, pix=pix, pix_bwd=pix_bwd,
+            masks=masks, pix=pix, pix_bwd=pix_bwd, cull=args.fast_raster_cull == "on",
         )
     elif args.fast_raster_bwd == "lane":
         render, _ = grendel_fast.rasterize_packed(
