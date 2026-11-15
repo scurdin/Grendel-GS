@@ -1,4 +1,5 @@
 import os
+import time
 import torch
 import json
 from utils.loss_utils import l1_loss
@@ -36,6 +37,9 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
     timers = Timer(args)
     utils.set_timers(timers)
     prepare_output_and_logger(dataset_args)
+    if utils.GLOBAL_RANK == 0:  # all arguments, for analysis scripts (as branch faster)
+        with open(args.log_folder + "/args.json", "w") as f:
+            json.dump(vars(args), f)
     utils.log_cpu_memory_usage("at the beginning of training")
     start_from_this_iteration = 1
 
@@ -92,6 +96,12 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
     num_trained_batches = 0
 
     ema_loss_for_log = 0
+    step_times_file = None
+    if args.log_step_times and utils.GLOBAL_RANK == 0:
+        step_times_file = open(
+            args.log_folder + "/step_times_ws=" + str(utils.WORLD_SIZE) + "_rk=0.log",
+            "a",
+        )
     for iteration in range(
         start_from_this_iteration, opt_args.iterations + 1, args.bsz
     ):
@@ -340,6 +350,9 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
         if utils.check_enable_python_timer():
             timers.printTimers(iteration, mode="sum")
         log_file.flush()
+        if step_times_file is not None:
+            step_times_file.write(f"{iteration} {time.time():.6f}\n")
+            step_times_file.flush()
 
     # Finish training
     if opt_args.iterations not in args.save_iterations:

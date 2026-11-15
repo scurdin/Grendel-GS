@@ -24,6 +24,7 @@ from gsplat import (
     rasterize_to_pixels,
 )
 from scene.gaussian_model import GaussianModel
+from gaussian_renderer import gsplat_raster
 import utils.general_utils as utils
 import torch.distributed.nn.functional as dist_func
 
@@ -1337,16 +1338,17 @@ def gsplat_render_final(batched_screenspace_pkg, batched_strategies, tile_size=1
         # record_time_start : torch operator(torch.autograd.func)
 
         # Rasterize to pixels. batched_rendered_image: (B, image_height, image_width, 3)
-        rendered_images, _ = rasterize_to_pixels(
-            means2d=means2D,
-            conics=conics,
-            colors=colors,
-            opacities=opacities,
-            image_width=image_width,
-            image_height=image_height,
-            tile_size=tile_size,
-            isect_offsets=isect_offsets,
-            flatten_ids=flatten_ids,
+        assert tile_size == gsplat_raster.TILE
+        rendered_images = gsplat_raster.rasterize(
+            utils.get_args(),
+            means2D,
+            conics,
+            colors,
+            opacities,
+            image_width,
+            image_height,
+            isect_offsets,
+            flatten_ids,
             backgrounds=backgrounds,
         )
 
@@ -1455,18 +1457,25 @@ def gsplat_render_final(batched_screenspace_pkg, batched_strategies, tile_size=1
                 )  # (B, tile_height, tile_width)
 
                 # Rasterize to pixels. batched_rendered_image: (B, image_height, image_width, 3)
-                rendered_image, _ = rasterize_to_pixels(
-                    means2d=means2D_redistributed,
-                    conics=conics_redistributed,
-                    colors=colors_redistributed,
-                    opacities=opacities_redistributed,
-                    image_width=image_width,
-                    image_height=image_height,
-                    tile_size=tile_size,
-                    isect_offsets=isect_offsets,
-                    flatten_ids=flatten_ids,
+                # local tiles (rows of this GPU) from the strategy, without a sync
+                rank = strategy.gpu_ids.index(utils.GLOBAL_RANK)
+                local_tiles = (
+                    strategy.division_pos[rank + 1] - strategy.division_pos[rank]
+                ) * tile_width
+                assert tile_size == gsplat_raster.TILE
+                rendered_image = gsplat_raster.rasterize(
+                    utils.get_args(),
+                    means2D_redistributed,
+                    conics_redistributed,
+                    colors_redistributed,
+                    opacities_redistributed,
+                    image_width,
+                    image_height,
+                    isect_offsets,
+                    flatten_ids,
                     backgrounds=backgrounds,
                     masks=compute_locally.unsqueeze(0),
+                    tiles=local_tiles,
                 )
 
                 rendered_image = rendered_image.squeeze(0).permute(2, 0, 1).contiguous()

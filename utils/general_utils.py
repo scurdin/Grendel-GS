@@ -520,7 +520,7 @@ def merge_multiple_checkpoints(checkpoint_files):
     start_from_this_iteration = 0
     for checkpoint_file in checkpoint_files:
         (model_params, start_from_this_iteration) = torch.load(
-            checkpoint_file, map_location=f"cuda:{LOCAL_RANK}"
+            checkpoint_file, map_location=f"cuda:{LOCAL_RANK}", weights_only=False
         )
         all_model_params.append(model_params)
 
@@ -568,7 +568,7 @@ def get_part_of_checkpoints(checkpoint_file, num_parts, part_id):
     global LOCAL_RANK
 
     (model_params, start_from_this_iteration) = torch.load(
-        checkpoint_file, map_location=f"cuda:{LOCAL_RANK}"
+        checkpoint_file, map_location=f"cuda:{LOCAL_RANK}", weights_only=False
     )
 
     num_gaussians = model_params[1].shape[0]
@@ -662,7 +662,7 @@ def load_checkpoint(args):
             + str(DEFAULT_GROUP.rank())
             + ".pth"
         )
-        (model_params, start_from_this_iteration) = torch.load(file_name)
+        (model_params, start_from_this_iteration) = torch.load(file_name, weights_only=False)
 
     elif number_files > DEFAULT_GROUP.size():
         assert (

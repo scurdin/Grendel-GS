@@ -75,6 +75,16 @@ class AuxiliaryParams(ParamGroup):
         self.log_interval = 250
         self.llffhold = 8
         self.backend = "default" # "default", "gsplat"
+        # Rasterizer of the gsplat backend on gsplat's tile lists
+        # (gaussian_renderer/gsplat_raster.py, kernels in submodules/warp-raster):
+        # "gsplat" (rasterize_to_pixels), "warp" (warp-autonomous rasterizer of
+        # the fast backend), "yang" (Yang et al. 2026's warp-culled design).
+        self.gsplat_raster = "gsplat"
+        self.warp_cull = "on"  # "on", "off": per-warp ellipse cull of "warp"
+        self.warp_pix = "auto"  # "auto", "1", "2", "4": pixels per thread of "warp"
+        self.yang_batch = 192  # entries per shared-memory batch of "yang"
+        self.yang_cull = "bbox"  # "bbox" (paper), "ellipse" (warp's test)
+        self.yang_reduce = "warp"  # backward: "warp" (gsplat's sums), "pair"
         super().__init__(parser, "Loading Parameters", sentinel)
 
     def extract(self, args):
@@ -177,6 +187,9 @@ class DistributionParams(ParamGroup):
 class BenchmarkParams(ParamGroup):
     def __init__(self, parser):
         self.enable_timer = False  # Log running time from python side.
+        # Write the wall time at the end of every step (after its final
+        # cuda.synchronize) to step_times_ws=<W>_rk=0.log (as branch faster).
+        self.log_step_times = False
         self.end2end_time = True  # Log end2end training time.
         self.zhx_time = False  # Log running time from gpu side.
         self.check_gpu_memory = False  # check gpu memory usage.
