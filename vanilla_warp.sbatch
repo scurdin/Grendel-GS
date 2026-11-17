@@ -111,6 +111,8 @@ EOF
 python3 - <<'PY'
 import datetime, glob, os, statistics as st
 out, start = os.environ["OUT"], int(os.environ["START"])
+if not os.path.exists(f"{out}/runs.txt"):  # PHASES=test only
+    raise SystemExit(0)
 marks = {}
 for l in open(f"{out}/runs.txt"):
     run, what, t = l.split()
