@@ -1,11 +1,18 @@
 """Correctness of --gsplat_raster (gaussian_renderer/gsplat_raster.py) on the
 gsplat backend's inputs: unpacked [C, N] tensors, gsplat's 3-sigma tile lists
 (isect_tiles, packed=False), a band of tile rows as compute_locally gives it,
-or no mask (1-GPU path). The warp and Yang rasterizers must render gsplat's
-image bit for bit; gradients of means2d, conics, colors and opacities match
-gsplat's to a relative L2 error of 1e-4 (gsplat recovers T_final from 1 - T,
-which loses precision where T is small; profiling/test_fast_kernels.py on
-branch faster). 1 GPU, < 1 min.
+or no mask (1-GPU path). Per mask setting:
+1. Every warp and Yang variant renders gsplat's image bit for bit.
+2. Their gradients of means2d, conics, colors and opacities agree with the
+   warp rasterizer's to a relative L2 error of 1e-5 (summation order only).
+3. gsplat keeps 1 - T and recovers T_final = 1 - alpha in its backward, which
+   loses relative precision where T is small; the warp rasterizer keeps T.
+   Fed gsplat's T_final, the warp backward must give gsplat's gradients to
+   1e-4 of their max (as profiling/test_fast_kernels.py on branch faster).
+   With its own T_final, the relative L2 gap to gsplat is printed and must
+   stay below 1e-3 (job 5363407: 1.3-1.8e-4 on this scene, the same for all
+   variants).
+1 GPU, < 1 min.
 """
 
 import math
@@ -67,25 +74,55 @@ variants += [("yang", dict(gsplat_raster="yang")),
              ("yang ellipse", dict(gsplat_raster="yang", yang_cull="ellipse")),
              ("yang pair", dict(gsplat_raster="yang", yang_reduce="pair"))]
 
+import warp_raster  # noqa: E402
+from gsplat.cuda._wrapper import _make_lazy_cuda_func  # noqa: E402
+
+NAMES = ["means2d", "conics", "colors", "opacities"]
+
+
+def report(name, ok, msg):
+    print(f"{'ok  ' if ok else 'FAIL'} {name}: {msg}")
+    if not ok:
+        failures.append(name)
+
+
+def rel_l2(a, b):
+    return ((a - b).norm() / b.norm()).item()
+
+
 for mtag, masks, bg in [("no mask", None, None),
                         ("band mask + bg", band, torch.rand(C, 3, device=dev))]:
     img_g, g_g = run(args(), masks, bg)
+    img_w, g_w = run(args(gsplat_raster="warp"), masks, bg)
+    # 1., 2.: every variant against gsplat's image and the warp gradients
     for tag, kw in variants:
         img, g = run(args(**kw), masks, bg)
         err = (img - img_g).abs().max().item()
-        ok = err == 0
-        print(f"{'ok  ' if ok else 'FAIL'} {mtag}, {tag}: image max abs err {err:.3e}")
-        if not ok:
-            failures.append(f"{mtag}, {tag}: image")
-        for name, a, b in zip(["means2d", "conics", "colors", "opacities"], g, g_g):
-            rel = ((a - b).norm() / b.norm()).item()
-            ok = rel < 1e-4
-            print(f"{'ok  ' if ok else 'FAIL'} {mtag}, {tag}: grad {name} rel L2 {rel:.2e}")
-            if not ok:
-                failures.append(f"{mtag}, {tag}: grad {name}")
+        report(f"{mtag}, {tag}: image", err == 0, f"max abs err vs gsplat {err:.3e}")
+        for name, a, b in zip(NAMES, g, g_w):
+            r = rel_l2(a, b)
+            report(f"{mtag}, {tag}: grad {name} vs warp", r < 1e-5, f"rel L2 {r:.2e}")
+    # 3. the warp backward fed gsplat's T_final, against gsplat
+    payload = torch.cat([x.detach() for x in (means2d, conics, colors, opac[..., None])],
+                        -1).reshape(-1, 9).contiguous()
+    y0s = torch.zeros(C, device=dev)
+    _, alpha_g, _ = _make_lazy_cuda_func("rasterize_to_pixels_fwd")(
+        *[x.detach().contiguous() for x in leaves], bg, masks, W, H, 16, offsets, flatten_ids)
+    w_args = (payload, y0s, bg, masks, W, H, offsets, flatten_ids)
+    _, T_w, last_w = warp_raster._C.warp_raster_fwd(*w_args, True, 2, 8)
+    T_gs = torch.where(T_w == 1, T_w, 1 - alpha_g[..., 0]).contiguous()
+    v_p = warp_raster._C.warp_raster_bwd(*w_args, T_gs, last_w, v_img.contiguous(), True, 2, 8)
+    for name, sl, b in zip(NAMES, [slice(0, 2), slice(2, 5), slice(5, 8), slice(8, 9)], g_g):
+        b = b.reshape(C * N, -1)
+        err = (v_p[:, sl] - b).abs().max().item()
+        scale = b.abs().max().item()
+        report(f"{mtag}: warp bwd with gsplat's T_final: grad {name}", err <= 1e-4 * scale,
+               f"max abs err {err:.3e} (scale {scale:.3e})")
+        r = rel_l2(g_w[NAMES.index(name)], g_g[NAMES.index(name)])
+        report(f"{mtag}: warp vs gsplat, own T_final: grad {name}", r < 1e-3,
+               f"rel L2 {r:.2e}")
 
 # auto pixels per thread from the tile count (thesis 3.3)
-import warp_raster  # noqa: E402
 
 sms = torch.cuda.get_device_properties(0).multi_processor_count
 print(f"auto pix on {sms} SMs: {C * th * tw} tiles -> {warp_raster.raster_pix('auto', C * th * tw)}, "
